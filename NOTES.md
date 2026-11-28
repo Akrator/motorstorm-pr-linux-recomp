@@ -418,3 +418,20 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   `+0x91` writers; whichever never fires but should is the gap. Read the main loop between loc_00534720 and loc_00534FB8 to
   learn what it does when `[obj+0xC]` is NULL (does it wait for a producer, or should it create the first entry itself and
   is skipping that because of a state/flag read elsewhere?).
+
+### Loop round 2: which candidate setters run
+- gdb breakpoints (non-stopping, 60 s) on all candidate `+0xC` setters and `+0x91` writers in 0x530000–0x538000. They run on
+  **this = 0x106B2650**, the owning object (0x106B2670 = 0x106B2650 + 0x20; **the polled slot is 0x106B2650 + 0x2C**):
+  0x530C98 ×51, **0x530F10 ×926**, **0x532F98 ×521**, the flag writers 0x536AB8 ×28 and 0x536C68 ×23. Other objects:
+  0x536F5C ×29 (0x106B5BA0/…), 0x537A58 ×27, 0x5379C0 ×1, 0x5339C8 ×3 (stack objects). Never called: 0x530C8C, 0x530F0C,
+  0x5318F4/F8, 0x53212C, 0x532F94, 0x5339C0, 0x536CF4/F8, 0x537010/30, 0x5370C4/D0, 0x537948, 0x537A54, 0x536A2C/30,
+  0x536AB4, 0x536C5C. (Pairs like 0x530F0C/0x530F10 are two entries into one body, so "never" on one half is meaningless.)
+- **False lead ruled out:** func_00537000 ran once with r3 = 0. It's called from **func_003BBC80 = the global-constructor
+  runner** (walks the .ctors table backwards from TOC+0x5DE0 until -1, calling each entry with no arguments), reached from
+  `.init` (func_00010200). r3 is just leftover there; 0x537000 is a global constructor. Logging `this = r3` only means
+  something for real member calls.
+- So the object 0x106B2650 is active (hundreds of method calls) but its field +0x2C is never set.
+- **Next (round 3):** (1) read what 0x530F10 / 0x532F98 / 0x530C98 do with `this` (they write some +0xC: of which
+  sub-object?), and the main loop between loc_00534720 and loc_00534FB8 for what it does while `[0x106B2650+0x2C]` is NULL;
+  (2) identify what kind of entry belongs in +0x2C (an object with a byte flag at +0x91 and a status compared with 0xB), e.g.
+  find code that reads `+0x91` and compares a field with 0xB elsewhere, to learn the class and its creator.
