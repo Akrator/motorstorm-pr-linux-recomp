@@ -371,3 +371,8 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
 - **Next:** what does the main loop at func_005346A8 wait for? Sample `ctx->gpr` and the memory it reads (as was done for the
   glyph packer: `-DPORT_DEBUG_TUS=<chunk of 005346A8>`, line numbers, then the polled addresses). Also: is the Bink IO thread
   reading at all (fd reads after the header) and is any GCM command/flip issued (DIAGNOSTICS: FLIP_DBG / GCM_* switches)?
+- **Main loop (boot 59, chunk 005 built with -g via `-DPORT_DEBUG_TUS=ppu_recomp_005.cpp`):** func_005346A8 spends its time at
+  lines 350620/350630 (`sys_time_get_system_time` + func_00757768, a time-difference helper). The surrounding block
+  (from loc_00534FB8) loops back to loc_00534720 unless **the byte at `[[r25] + 0x91]` is non-zero**, followed by a check
+  for a status value 0xB. **Next:** read r25 live (the sample script records ctx->gpr), find what object `[r25]` is, watch
+  that byte with `PPU_WWATCH=<ea+0x91> PPU_WWATCH_LEN=1` and find which subsystem should set it (loading / Bink / audio).
