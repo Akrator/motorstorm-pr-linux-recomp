@@ -401,3 +401,20 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   MultiStream healthy (0 BLOCKED, ~8.2k signals, 74 waits). **The interpreter fallback is no longer needed.**
 - **Run line now:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
 - Still open: the main loop waits for the list at 0x106B2670 (+0xC never set), see above; no frame yet.
+
+### Loop round 1: who should fill 0x106B2670+0xC
+- The object at 0x106B2670 is created once at boot: constructor **func_00532130** (`this` = r3 = 0x106B2670), reached
+  indirectly (no direct callers in the lift) from **func_00047098 < func_00061988 < func_00013CD8** (startup path). It
+  allocates via func_007568C8 and stores itself into an owner's field +4; it sets +0x0/+0x4/+0x8 and +0x18, not +0xC.
+- **Hardware watchpoint** (gdb `watch -l` on host `vm_base+0x106B267C`, armed right after the constructor): **no write at all in
+  60 s**, from game code, runtime or DMA.
+- The class's methods sit together around 0x00530000–0x00538000 (constructor 0x532130, main loop 0x5346A8, the `+0x91` flag
+  writers 0x536A2C..0x536C68). Functions in that range that store to some `+0xC`: 0x530C8C/C98, 0x530F0C/F10, 0x5318F4/F8,
+  0x53212C/30, 0x532F94/98, 0x5339C0/C8, **0x5346A8 itself (3 sites)**, 0x536CF4/F8, 0x536F5C, 0x537000/10/30, 0x5370C4/D0,
+  0x537948, 0x5379C0, 0x537A54/58. (Pairs like 0x530C8C/0x530C98 are two entries into the same body.)
+- The main loop writes small records (+0x0..+0x14, `+0xC` from a register) at loc_005349A8, so it manages several records
+  of this kind; whether it is also the consumer of the list is not established yet.
+- **Next (round 2):** set gdb breakpoints on the candidate setters above (all at once; log which ever fire, with `this`) and on the
+  `+0x91` writers; whichever never fires but should is the gap. Read the main loop between loc_00534720 and loc_00534FB8 to
+  learn what it does when `[obj+0xC]` is NULL (does it wait for a producer, or should it create the first entry itself and
+  is skipping that because of a state/flag read elsewhere?).
