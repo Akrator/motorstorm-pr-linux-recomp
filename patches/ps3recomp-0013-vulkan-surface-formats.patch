@@ -1,0 +1,167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b64ba14f..1ab43b71 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -722,6 +722,9 @@ endif()
+ # Vulkan backend bring-up smoke test (Linux and Windows): loader, optional
+ # window, pump, present and shutdown, twice, with no command stream.
+ if(PS3RECOMP_RSX_VULKAN)
++    # Synthetic format-enumeration coverage; it needs Vulkan headers, not a GPU.
++    add_executable(test_vk_surface_formats libs/video/tests/test_vk_surface_formats.c)
++    target_include_directories(test_vk_surface_formats PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+     add_executable(test_vulkan_backend_smoke
+         libs/video/tests/test_vulkan_backend_smoke.c
+         runtime/host/host_stubs.c
+diff --git a/libs/video/rsx_vk_surface_formats.h b/libs/video/rsx_vk_surface_formats.h
+new file mode 100644
+index 00000000..5e41d880
+--- /dev/null
++++ b/libs/video/rsx_vk_surface_formats.h
+@@ -0,0 +1,44 @@
++/* Surface format enumeration for the optional Vulkan window. */
++#ifndef PS3RECOMP_RSX_VK_SURFACE_FORMATS_H
++#define PS3RECOMP_RSX_VK_SURFACE_FORMATS_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <vulkan/vulkan.h>
++
++/* Enumerate the whole list: some Wayland compositors report more than 64
++ * combinations. Retry a changing list rather than treating VK_INCOMPLETE as
++ * a fatal driver error. A bounded retry avoids hanging on an unstable surface. */
++static VkResult rsx_vk_choose_surface_format(PFN_vkGetPhysicalDeviceSurfaceFormatsKHR query,
++                                              VkPhysicalDevice device, VkSurfaceKHR surface,
++                                              VkSurfaceFormatKHR* selected)
++{
++    for (unsigned attempt = 0; attempt < 4; ++attempt) {
++        uint32_t count = 0;
++        VkResult result = query(device, surface, &count, NULL);
++        if (result != VK_SUCCESS) return result;
++        if (!count) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        size_t bytes = (size_t)count * sizeof(VkSurfaceFormatKHR);
++        if (bytes / sizeof(VkSurfaceFormatKHR) != count) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        VkSurfaceFormatKHR* formats = (VkSurfaceFormatKHR*)malloc(bytes);
++        if (!formats) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        result = query(device, surface, &count, formats);
++        if (result == VK_INCOMPLETE) { free(formats); continue; }
++        if (result != VK_SUCCESS) { free(formats); return result; }
++        if (!count) { free(formats); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
++        *selected = formats[0];
++        if (count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
++            selected->format = VK_FORMAT_B8G8R8A8_UNORM;
++        } else {
++            static const VkFormat preferred[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
++            int found = 0;
++            for (size_t k = 0; k < 2 && !found; ++k)
++                for (uint32_t i = 0; i < count; ++i)
++                    if (formats[i].format == preferred[k]) { *selected = formats[i]; found = 1; break; }
++        }
++        free(formats);
++        return VK_SUCCESS;
++    }
++    return VK_INCOMPLETE;
++}
++#endif
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 6f325854..260f82fd 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -53,6 +53,7 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include "rsx_vulkan_backend.h"
++#include "rsx_vk_surface_formats.h"
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_texture_layout.h"
+ #include "rsx_vp_decompiler.h"
+@@ -1996,25 +1997,11 @@ static int vk_create_swapchain(void)
+         VK_LOG("swapchain images cannot be blit destinations\n"); return -1;
+     }
+ 
+-    u32 nf = 0;
+-    VK_CHECK(pvkGetPhysicalDeviceSurfaceFormatsKHR(s_vk.phys, s_vk.surface, &nf, NULL),
+-             "vkGetPhysicalDeviceSurfaceFormatsKHR");
+-    if (nf == 0) { VK_LOG("surface reports no formats\n"); return -1; }
+-    if (nf > 64) nf = 64;
+-    VkSurfaceFormatKHR fmts[64];
+-    VK_CHECK(pvkGetPhysicalDeviceSurfaceFormatsKHR(s_vk.phys, s_vk.surface, &nf, fmts),
+-             "vkGetPhysicalDeviceSurfaceFormatsKHR");
+     /* UNORM, not SRGB: the offscreen target holds the guest's values as-is. */
+-    VkSurfaceFormatKHR fmt = fmts[0];
+-    if (nf == 1 && fmts[0].format == VK_FORMAT_UNDEFINED) {
+-        fmt.format = VK_FORMAT_B8G8R8A8_UNORM;
+-    } else {
+-        static const VkFormat pref[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+-        int found = 0;
+-        for (size_t k = 0; k < 2 && !found; k++)
+-            for (u32 i = 0; i < nf; i++)
+-                if (fmts[i].format == pref[k]) { fmt = fmts[i]; found = 1; break; }
+-    }
++    VkSurfaceFormatKHR fmt;
++    VK_CHECK(rsx_vk_choose_surface_format(pvkGetPhysicalDeviceSurfaceFormatsKHR,
++                                          s_vk.phys, s_vk.surface, &fmt),
++             "vkGetPhysicalDeviceSurfaceFormatsKHR");
+     VkFormatProperties fp;
+     pvkGetPhysicalDeviceFormatProperties(s_vk.phys, fmt.format, &fp);
+     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+diff --git a/libs/video/tests/test_vk_surface_formats.c b/libs/video/tests/test_vk_surface_formats.c
+new file mode 100644
+index 00000000..9d7fa7fb
+--- /dev/null
++++ b/libs/video/tests/test_vk_surface_formats.c
+@@ -0,0 +1,55 @@
++/* Synthetic surface-format tests; no Vulkan driver or window required. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vk_surface_formats.h"
++#include <assert.h>
++#include <stdio.h>
++
++static int mode, queries, fills;
++static VKAPI_ATTR VkResult VKAPI_CALL fake_formats(VkPhysicalDevice device, VkSurfaceKHR surface,
++                                                    uint32_t* count, VkSurfaceFormatKHR* out)
++{
++    (void)device; (void)surface;
++    if (!out) {
++        ++queries;
++        if (mode == 3) return VK_ERROR_SURFACE_LOST_KHR;
++        *count = mode == 2 ? 0 : mode == 4 ? 1 : mode == 1 && queries == 1 ? 32 : 128;
++        return VK_SUCCESS;
++    }
++    ++fills;
++    if (mode == 5 || (mode == 1 && fills == 1)) return VK_INCOMPLETE;
++    if (mode == 4) {
++        out[0].format = VK_FORMAT_UNDEFINED;
++        out[0].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++        *count = 1;
++        return VK_SUCCESS;
++    }
++    assert(*count >= 128);
++    for (uint32_t i = 0; i < 128; ++i) {
++        out[i].format = VK_FORMAT_R8G8B8A8_SRGB;
++        out[i].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    }
++    out[75].format = VK_FORMAT_R8G8B8A8_UNORM;
++    out[100].format = VK_FORMAT_B8G8R8A8_UNORM;
++    *count = 128;
++    return VK_SUCCESS;
++}
++
++int main(void)
++{
++    VkSurfaceFormatKHR fmt;
++    for (mode = 0; mode <= 5; ++mode) {
++        queries = fills = 0;
++        VkResult r = rsx_vk_choose_surface_format(fake_formats, VK_NULL_HANDLE, VK_NULL_HANDLE, &fmt);
++        if (mode == 2) assert(r == VK_ERROR_FORMAT_NOT_SUPPORTED && !fills);
++        else if (mode == 3) assert(r == VK_ERROR_SURFACE_LOST_KHR && !fills);
++        else if (mode == 5) assert(r == VK_INCOMPLETE && queries == 4 && fills == 4);
++        else {
++            assert(r == VK_SUCCESS && fmt.format == VK_FORMAT_B8G8R8A8_UNORM);
++            if (mode == 1) assert(queries == 2 && fills == 2);
++        }
++    }
++    puts("surface format enumeration: all checks passed");
++    return 0;
++}

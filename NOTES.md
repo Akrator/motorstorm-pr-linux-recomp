@@ -464,3 +464,48 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
 - **Run line:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
 - Loop stopped here per its protocol (first frame presented); the user decides the next milestone (e.g. intro → menu,
   input, audio output, performance).
+
+### Handoff: menu investigation blocked by unavailable Vulkan device
+- Both repositories were clean before the handoff. The user selected the main menu and menu input as the next milestone.
+- This execution environment exposes neither `/dev/dri` nor `/dev/kfd`; `vulkaninfo --summary` reported
+  `vkEnumeratePhysicalDevices failed with ERROR_INITIALIZATION_FAILED`. The only visible Vulkan ICD manifest was Radeon.
+- A separate bounded boot, `runs/handoff-probe-MDrq0vrm/boot.log`, reached guest startup but recorded
+  `vkEnumeratePhysicalDevices failed (VkResult -3)` and `Vulkan backend init FAILED` (lines 59–60). No frame dump was
+  produced. The run was forcibly stopped by the 20-second timeout (exit 137 after the kill grace period), not diagnosed
+  as a guest crash. It did not establish what happens after the intro or whether menu input works.
+- The saved boot 67 log identified an RX 7900 XTX and a second AMD GPU; those devices are not visible in the current
+  execution environment. Restore GPU access or run on the host to continue; do not interpret the unavailable device as
+  a game or Vulkan backend defect. The intro file reports a duration of approximately 105.4 seconds via ffprobe.
+- The runtime documents keyboard fallback when its window has focus: arrows for d-pad, Z for Cross, and Enter for Start
+  (`ps3recomp/libs/input/cellPad.c`). `PAD_FILE` also supports controlled input.
+
+### Handoff: Wayland window recovered, input and menu unverified
+- The user ran the port on the host GPU. The initial run omitted `PS3RECOMP_VK_WINDOW=1`, so it was headless despite
+  the misleading generic `window open` log. With the switch, `runs/menu-window-0zqdLIxI/boot.log:59–65` showed
+  Wayland and `vkGetPhysicalDeviceSurfaceFormatsKHR` returning VkResult 5 (`VK_INCOMPLETE`), after which the
+  swapchain was disabled. The backend limited the queried list to 64 entries and rejected incomplete results.
+- Toolkit change: enumerate the complete format list dynamically and retry a changing list, with a bounded retry and
+  explicit allocation/error handling. Synthetic `test_vk_surface_formats` checks >64 entries, preference beyond index
+  64, a changing list, empty/error responses and bounded repeated incompleteness; it passes. Port rebuilt successfully.
+- Host retest `runs/menu-fixed-llIONIhK/boot.log:59–70` created a Wayland swapchain; user confirms the window opens
+  and intro plays. Captured `runs/menu-fixed-llIONIhK/observation.png` shows an avatar and interface icons but no legible
+  text. Its identity as the main menu is not established. User reported that controls did not change an earlier screen.
+- That log line 11346 says keyboard fallback active; the code logs it only after a mapped key is detected while focused.
+  It does not say which key, whether the guest received a usable button edge, or whether the screen reacted. The user
+  reported trying Z, Enter and WASD while focused; WASD is not the d-pad mapping. In host run
+  `runs/menu-fixed-Tbb1DdQM`, the user reports that arrow keys change the character and zoom in/out, while Z does not
+  advance. The user subsequently reported A changes sex, X does nothing, and Y opens a menu without text; they confirmed
+  Y is the accept key. The Linux fallback reads physical SDL scancodes: on a German QWERTZ keyboard the physical key SDL
+  names Z is labelled Y, consistent with that observation. This
+  verifies visible directional and A-key responses; the textless menu's identity is unknown. The saved
+  `observation-character.png` shows a different character than the previous capture. In `menu-fixed-3k2Mgfwo`, the
+  user described Y opening a black overlay with selectable but unreadable entries; `observation-overlay.png` confirms
+  a dark overlay without legible text. The user navigated the textless selections and reported entering a race but could
+  not finish it because of graphics bugs. `menu-fixed-3k2Mgfwo/observation-race.png` is almost entirely white, with some
+  visible UI shapes. The main menu identity, missing-text cause and white-frame cause are not yet established.
+- Independently, the synthetic SDL keyboard test `libs/input/tests/test_pad_keyboard.c` passed, including arrows, Z and
+  Enter through guest report serialization. `python3 tools/test_pad_file_reports.py` also passed all seven cases. These
+  fixtures do not by themselves prove that a real menu reacts to input; the subsequent host run supplied that evidence.
+- Toolkit patch `patches/ps3recomp-0013-vulkan-surface-formats.patch` contains the verified window fix and synthetic
+  regression test, and applies against `ps3recomp` at `b477e8bd`. Font trace diagnostics remain local and are not part of
+  that patch. The missing menu text and washed-out race frame remain to be investigated.

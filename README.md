@@ -9,9 +9,11 @@ disc and a decrypted `EBOOT.ELF` from it; the build lifts the game on your machi
 `.gitignore` is an allowlist for that reason.
 
 ## Status
-Builds and boots into early startup (SPURS, FIOS streaming, Vulkan window, `ms2.psarc` opened).
-Currently blocked on the SPURS LFQueue producer for the edgezlib inflate task.
-See [NOTES.md](NOTES.md) for the full log of what was done and why.
+The port builds, plays the intro in a Vulkan window and has rendered a character-selection-like
+screen. The user navigated using keyboard input and reports reaching a race, but severe rendering
+corruption prevented finishing it. Menu text is missing, and the main menu has not been clearly
+identified. The working Vulkan surface-format fix is currently an uncommitted change in the local
+ps3recomp checkout. See [NOTES.md](NOTES.md) for the evidence and working log.
 
 ## Layout
 | Path | What |
