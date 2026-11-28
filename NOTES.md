@@ -585,3 +585,21 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   receive against plausible exposure values, and check whether a slot the title never wrote holds stale data. Keep the
   sRGB path under suspicion as the alternative (double encode), but change it only with evidence. Preserve the
   user-supplied run artifacts locally.
+
+### Race rendering: constant dump, and why shader/pass pairing needs one run
+- `runs/race-consts-MOfyuCMG` (`RSX_ENGINE_FP_CONST_DUMP`, 186 pipelines) dumps the **inline** fragment constants the
+  decompiled shaders use. `rsx_fp_collect_constants` reads them from the program ucode, so they are the program's own
+  baked constants, not a title-side upload (RSX has no separate fragment-constant file). Sampled values look plausible
+  rather than garbage: pass 004's pipeline has 21 constants with only #0..#2 set (-35.96, -83.53, -300, 0 / 1,0,0,0 /
+  1,0,0,0); the additive light pass (pass 009) has 59 declared and only #0..#3 non-zero; the scene resolve has a single
+  1/256 scale. No obviously broken exposure term, so the over-brightness is not explained by an uninitialised constant.
+- **Trap worth remembering:** pipeline numbers are assigned per process and are **not stable across runs**. In the
+  const run pass 022 uses pipe 97 and pass 032 pipe 86; in the earlier shader run the same passes used different
+  numbers, so pairing a `pipeN.ps.hlsl` from one run with `pipeN` from another run is invalid. Any shader↔pass
+  conclusion has to come from a run that dumps passes **and** shaders together.
+- State of the diagnosis after these runs: the wash-out is in the scene/glow path, not the present path; the composite
+  is dominated by an additive layer that is largely independent of scene brightness; sRGB encode follows the documented
+  NV4097 rule; inline constants look sane. The strongest remaining lever is to subtract the additive layer
+  experimentally — `RSX_ENGINE_SKIP_FP=<fp hash>` drops one fragment program's draws, and the log prints each
+  pipeline's `fp` hash (`[rsx engine] pipeline <hash>: guest vp …, fp <hash>`) — first for the bloom/glow up-sample
+  programs, then for the final composite, comparing the presented frame after each.
