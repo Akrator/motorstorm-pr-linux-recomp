@@ -355,3 +355,19 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   `fw_private/`, never committed) so the interpreter isn't needed; (2) sample the main thread and the Bink threads again to find
   the next wait; (3) check the missing audio/*.mng/.vsb files (7z extraction vs psarc).
 - **Run line now:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash SPU_INTERP_UNLIFTED=1 PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
+
+### Session: after MultiStream runs: what holds the first frame
+- The ISO's `PS3_GAME/USRDIR/audio` directory is **empty on the disc itself** (`7z l`), so the extraction is fine. The failed
+  opens of `audio/dspsettings/*.mng` / `audio/atvsmall_player.vsb` under /dev_bdvd are the game probing the disc. The
+  files presumably come from ms2.psarc (FIOS). Not a blocker as far as seen.
+- Boot 58 thread snapshot (60 s, run line with PS3_DEV_FLASH + SPU_INTERP_UNLIFTED):
+  - main thread: `00435EB0 < 005346A8 < 00018518 < 00780170 < 00082358`, inside `sys_time_get_system_time`. The host
+    frame `ppu_gcm_pump` is just the FIFO pump every `ps3_hle_call` runs, not a GPU wait. **Same time-polling loop as before.**
+  - binkspu (SPU thread) is actively executing (not waiting). The Bink IO (tid 28) and Bink Audio (tid 27) threads were inside
+    `sys_mutex_lock` (guest 00C71238 / 00C6AA78) at the snapshot; earlier MUTEX_WATCH found no wait > 5 s. Recheck with
+    MUTEX_WATCH now that audio runs.
+  - The MultiStream update thread sleeps normally (clock_nanosleep), the audio task waits for its next signal: healthy.
+  - Both `AsyncRenderThread`s (tid 14, 25; entry 0x01088970) exit deliberately with status 0xBABE: short-lived workers, not crashes.
+- **Next:** what does the main loop at func_005346A8 wait for? Sample `ctx->gpr` and the memory it reads (as was done for the
+  glyph packer: `-DPORT_DEBUG_TUS=<chunk of 005346A8>`, line numbers, then the polled addresses). Also: is the Bink IO thread
+  reading at all (fd reads after the header) and is any GCM command/flip issued (DIAGNOSTICS: FLIP_DBG / GCM_* switches)?
