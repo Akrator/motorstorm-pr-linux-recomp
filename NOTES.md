@@ -535,3 +535,22 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   `observation.png` shows the controls screen with fully legible German labels ("Bewegungssensor", "Bremsen/rückwärts",
   "Nach rechts/links lenken", "Kamera Ändern", "Hupe/Spott", "LADEVORGANG"). The user notes the text looks slightly washed
   out, possibly a resolution scaling artefact — not investigated.
+
+### Race rendering investigation: pass capture, feedback draw drops
+- Host capture `runs/race-pass-jf6k4G7N/passes/passes.txt` begins after a frame of 1040 guest draws and records
+  12 passes. In pass 004, colour target A at 0x00750000 is already strongly white at pass close: sampling every
+  eighth pixel gives 78.2% near-white in its left 1280x720 half, 64.0% in the right. Target B is not similarly
+  saturated. Pass 004 has 204 recorded draws and no recorded clear; its initial contents were not captured, so
+  this does not prove which draw or preceding pass made it white. Pass 003 targets a different surface.
+- Target A from pass 004 and pass 008 is byte-identical, while passes 009 and 010 alter approximately 0.11% and
+  0.60% of its pixels respectively. The observed white scene therefore predates those later pass-close captures;
+  do not infer that pass 004 created the white background without a pre-pass image.
+- The same run's `boot.log:30725-31158` reports repeated rejected own-target feedback: texture 2556x719, target
+  2560x720, matching pitch 10240. `rsx_draw_engine.c` requires equal dimensions; on rejection
+  `sink_bind_textures` returns `ENG_INVALID`, causing `sink_end` to skip the entire draw. These are real dropped
+  draws, but their contribution to the white frame is not proven. They do not appear in `draws.txt`, because
+  `pd_note` runs only after successful texture binding. Do not relax the dimension check blindly: normalized
+  coordinates, pitch, crop and sampler behavior must be preserved.
+- Next: capture the target before pass 004 and correlate rejected draws with frame, render target and shader hash,
+  including rejected events in pass diagnostics or via a bounded opt-in trace. Then isolate the earliest bad write
+  or show whether existing saturated pixels predate the capture. Preserve the user-supplied run artifacts locally.
