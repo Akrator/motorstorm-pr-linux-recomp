@@ -159,3 +159,42 @@ opens `/dev_bdvd/PS3_GAME/USRDIR/ms2.psarc`. Problems seen:
   GetState offline polling. Next: find what the render path waits on before the first flip.
 - The game ignores SIGINT once it's this far; stop it with SIGTERM/SIGKILL.
 - Still open: the audio-mode layout (cellAudioOutGetDeviceInfo), titleId placeholder BLES00000.
+
+## Next step (first frame): session log
+
+### Method: where is the main thread?
+- `ptrace_scope=1` blocks attaching to a running game, so the game is launched *under* gdb
+  (scratch `sample.py`: run, interrupt after ~50 s, sample `thread 1` repeatedly). Lifted functions are named
+  `func_<guest address>`, so host backtraces are guest call chains. `PORT_DEBUG_TUS=ppu_recomp_NNN.cpp`
+  (port CMake) adds `-g` to selected lifted chunks for line numbers and `ctx->gpr` reads.
+- `PS3_HLE_TRACE=N` logs the first N HLE calls (N is a budget: `sys_time_get_system_time` is polled heavily and
+  uses it up). `PS3_HLE_ARGS=<nid>` dumps r3..r10 for one import, which is the reliable way to check an ABI.
+
+### Blocker 1: main thread spins in a glyph-atlas packer (`func_00584C20`, called from 005867A8 / 001E8058)
+- Six samples, the same function; the control fields never change; the inner list walk is finite (30 nodes).
+- The rect it places: glyph 'A' (0x41) with width 2.7e8 (0x4D80EAEA) and height 0 in a 2048x1024 atlas: it never fits.
+- Root cause chain (all ps3recomp `libs/font/cellFont.c`, verified with PS3_HLE_ARGS on the game's calls):
+  1. `cellFontInitLibraryFreeTypeWithRevision`, `GetCharGlyphMetrics`, `GetKerning`, `SetupRenderScalePoint`,
+     `RenderSurfaceInit`, `RenderSurfaceSetScissor` and `EndLibrary` had no handler (faked CELL_OK).
+  2. `OpenFontFile` / `OpenFontMemory` had the wrong argument order: the SDK is (library, path, subNum, uniqueId, **font**).
+     The game passes the font in r7 and the HLE used r3 (the library) as the font.
+  3. `CreateRenderer` lacked the config argument: the handle was written into the config struct.
+  4. **Float arguments were lost:** the generic HLE call forwards only r3..r10, so `SetScalePixel`,
+     `SetupRenderScalePixel/Point`, `SetEffectWeight/Slant` and `RenderCharGlyphImage` got garbage floats.
+  5. `RenderCharGlyphImage`: floats take GPR slots in the PPC64 ABI, so metrics = r8 and transInfo = r9
+     (observed r6 = r7 = 0x48 junk). The HLE wrote metrics/image through 0x48, and the title's transInfo stayed garbage
+     (that's the packer's width). Also, the transInfo layout must be the SDK CellFontImageTransInfo
+     (Image, imageWidthByte, imageWidth@+8, imageHeight@+C, Surface, surfWidthByte).
+  6. `OpenFontFile` fopen()'d the raw guest path (`/dev_hdd1/...`). It now uses the PPU fs mapping
+     (`ppu_fs_host_path`, exported from runtime/ppu/ppu_fs.cpp).
+  7. Pre-existing crash: `stbtt_GetFontOffsetForIndex` returns -1 for non-font data and was passed to `stbtt_InitFont`
+     (out-of-bounds read). It's now treated as an invalid font.
+- Fix: context handlers (`cellfont_register_ctx`, wired in ppu_sysprx.cpp next to avconf) for the float functions
+  and the render call; SDK argument orders; the missing functions. Test: `tools/test_font_hle_args.py` (also runs
+  the existing font test, now with two extra stubs). Full suite: 189/189. Patch:
+  `patches/ps3recomp-0003-cellfont-sdk-args-floats-missing-imports.patch`.
+- Result: glyph metrics are real ('A' = 10x11, adv 8.1 at scale 18); the packer exits; save-data autoload
+  (`TIMEATTACK`, new) runs; Bink IO/Audio threads start; the intro `gui/video/gui/gui_intro_eu.bik` is opened; a second
+  SPURS taskset (0x0135D080, the video's) runs. **Still no flip.**
+- Wake bridge refinement: with two tasksets having task 0 enabled, the wake is matched to the taskset whose task got
+  the pushed queue as an argument (thread-local queue from the PushBody wrapper). All 8 wakes go to edgezlib.

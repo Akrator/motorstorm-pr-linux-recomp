@@ -70,30 +70,49 @@ static uint32_t be32_at(uint32_t ea)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* Which taskset of `spurs_ea` owns the waiting task `task_id`? A taskset whose
- * WAITING bit is set for it wins. The runtime's native WAIT_SIGNAL parks the
- * task host-side without publishing that guest bit (observed: waiting=0,
- * enabled=ready=task bit), so otherwise take a taskset in which the task is
- * enabled. Several candidates are reported; the first is used. */
+/* The queue the current thread is pushing (set by the PushBody wrapper), so a
+ * wake can be matched to the task that consumes that queue. */
+static thread_local uint32_t t_push_queue = 0;
+
+static bool task_args_hold(uint32_t ts, uint32_t task_id, uint32_t ea)
+{
+    const uint32_t args = spurs_taskset_taskinfo_ea(ts, task_id) + TI_ARGS;
+    for (uint32_t o = 0; o < 16; o += 4)
+        if (be32_at(args + o) == ea) return true;
+    return false;
+}
+
+/* Which taskset of `spurs_ea` owns the waiting task `task_id`? In order:
+ *  1. the one whose task got the pushed queue in its arguments (a consumer task
+ *     is handed its queue at creation, e.g. edgezlib: arg[0] = queue);
+ *  2. one whose WAITING bit is set for the task -- the runtime's native
+ *     WAIT_SIGNAL parks the task host-side without publishing that guest bit
+ *     (observed waiting=0, enabled=ready=task bit), so usually none;
+ *  3. one in which the task is enabled.
+ * Several candidates at the deciding level are reported; the first is used. */
 static uint32_t find_waiting_taskset(uint32_t spurs_ea, uint32_t task_id)
 {
     uint32_t sets[32];
     int n = spu_taskset_snapshot(sets, 32);
     if (n > 32) n = 32;
-    uint32_t waiting = 0, enabled = 0;
-    int n_waiting = 0, n_enabled = 0;
+    uint32_t by_queue = 0, waiting = 0, enabled = 0;
+    int n_queue = 0, n_waiting = 0, n_enabled = 0;
     for (int i = 0; i < n; i++) {
         const uint32_t ts = sets[i];
         const uint32_t owner_spurs = be32_at(ts + CSTS_SPURS + 4);   /* low word of the be u64 */
         if (owner_spurs != spurs_ea) continue;
+        if (!spurs_bitset_test(ts + CSTS_ENABLED, task_id)) continue;
+        if (t_push_queue && task_args_hold(ts, task_id, t_push_queue)) { if (!by_queue) by_queue = ts; n_queue++; }
         if (spurs_bitset_test(ts + CSTS_WAITING, task_id)) { if (!waiting) waiting = ts; n_waiting++; }
-        if (spurs_bitset_test(ts + CSTS_ENABLED, task_id)) { if (!enabled) enabled = ts; n_enabled++; }
+        if (!enabled) enabled = ts;
+        n_enabled++;
     }
-    const uint32_t found = waiting ? waiting : enabled;
-    const int matches = waiting ? n_waiting : n_enabled;
+    const uint32_t found = by_queue ? by_queue : waiting ? waiting : enabled;
+    const int matches = by_queue ? n_queue : waiting ? n_waiting : n_enabled;
     if (matches > 1)
-        fprintf(stderr, "[libsre-lle] wake: %d tasksets of spurs %08X match task %u (%s); using %08X\n",
-                matches, spurs_ea, task_id, waiting ? "waiting" : "enabled", found);
+        fprintf(stderr, "[libsre-lle] wake: %d tasksets of spurs %08X match task %u (%s, queue %08X); using %08X\n",
+                matches, spurs_ea, task_id, by_queue ? "queue arg" : waiting ? "waiting" : "enabled",
+                t_push_queue, found);
     return found;
 }
 
@@ -166,7 +185,9 @@ static void call_with_libsre_toc(ppu_context* ctx)
     if (log) dump_queue_line("before", q);
     uint64_t saved_r2 = ctx->gpr[2];
     ctx->gpr[2] = kLibsreToc;
+    if (is_push) t_push_queue = q;
     Fn(ctx);
+    if (is_push) t_push_queue = 0;
     ctx->gpr[2] = saved_r2;
     if (log) {
         logged++;

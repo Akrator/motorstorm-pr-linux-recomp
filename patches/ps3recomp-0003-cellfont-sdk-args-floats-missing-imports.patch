@@ -1,0 +1,621 @@
+diff --git a/libs/font/cellFont.c b/libs/font/cellFont.c
+index 4e239b55..63d4eea0 100644
+--- a/libs/font/cellFont.c
++++ b/libs/font/cellFont.c
+@@ -8,6 +8,10 @@
+ 
+ #include "cellFont.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
++#include "../../runtime/ppu/ppu_context.h"  /* float arguments arrive in f1/f2 (ctx adapters below) */
++#include "../../runtime/memory/vm.h"        /* VM_HLE_HEAP_BASE/SIZE */
++/* runtime/ppu/ppu_fs.cpp: the guest -> host mapping every PPU file open uses */
++void ppu_fs_host_path(char* out, size_t cap, const char* guest);
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -97,8 +101,10 @@ enum {
+     FONT_O_HANDLE = 0,  FONT_O_TYPE = 4,  FONT_O_SCALEX = 8, FONT_O_SCALEY = 12,
+     SURF_O_BUFFER = 0,  SURF_O_WIDTHBYTE = 4, SURF_O_PIXELSIZE = 8,
+     SURF_O_WIDTH  = 12, SURF_O_HEIGHT = 16,
+-    IMG_O_BUFFER  = 0,  IMG_O_WIDTHBYTE = 4,  IMG_O_PIXELSIZE = 8,
+-    IMG_O_WIDTH   = 12, IMG_O_HEIGHT = 16,
++    /* CellFontImageTransInfo: where the glyph landed in the surface. The
++     * title sizes its glyph-atlas slot from imageWidth/imageHeight. */
++    IMG_O_IMAGE   = 0,  IMG_O_IMAGEWIDTHBYTE = 4, IMG_O_IMAGEWIDTH = 8,
++    IMG_O_IMAGEHEIGHT = 12, IMG_O_SURFACE = 16, IMG_O_SURFWIDTHBYTE = 20,
+     LAY_O_BASELINEY = 0, LAY_O_LINEHEIGHT = 4, LAY_O_EFFECTHEIGHT = 8
+ };
+ 
+@@ -134,18 +140,23 @@ static void font_surface_load(CellFontRenderSurface* h,
+     h->height        = (s32)vm_read32(ea + SURF_O_HEIGHT);
+ }
+ 
+-/* buffer is left as the title set it -- we render into the surface, never
+- * hand back a buffer of our own. */
+-static void font_image_store(CellFontGlyphImage* guest_ea,
+-                             s32 widthByte, s32 pixelSizeByte, s32 w, s32 hgt)
++/* Fill the title's CellFontImageTransInfo for a glyph drawn at (dx, dy) of
++ * the surface whose guest buffer is surf_buf: Image points at that pixel,
++ * rows are the surface's pitch apart. */
++static void font_image_store(CellFontGlyphImage* guest_ea, u32 surf_buf, s32 surf_width_byte,
++                             s32 pixel_size, s32 dx, s32 dy, s32 w, s32 hgt)
+ {
+     u32 ea = FONT_EA(guest_ea);
+     if (!ea) return;
+-    vm_write32(ea + IMG_O_BUFFER,    0);
+-    vm_write32(ea + IMG_O_WIDTHBYTE, (u32)widthByte);
+-    vm_write32(ea + IMG_O_PIXELSIZE, (u32)pixelSizeByte);
+-    vm_write32(ea + IMG_O_WIDTH,     (u32)w);
+-    vm_write32(ea + IMG_O_HEIGHT,    (u32)hgt);
++    if (dx < 0) dx = 0;
++    if (dy < 0) dy = 0;
++    u32 image = surf_buf ? surf_buf + (u32)dy * (u32)surf_width_byte + (u32)dx * (u32)pixel_size : 0;
++    vm_write32(ea + IMG_O_IMAGE,          image);
++    vm_write32(ea + IMG_O_IMAGEWIDTHBYTE, (u32)surf_width_byte);
++    vm_write32(ea + IMG_O_IMAGEWIDTH,     (u32)(w > 0 ? w : 0));
++    vm_write32(ea + IMG_O_IMAGEHEIGHT,    (u32)(hgt > 0 ? hgt : 0));
++    vm_write32(ea + IMG_O_SURFACE,        surf_buf);
++    vm_write32(ea + IMG_O_SURFWIDTHBYTE,  (u32)surf_width_byte);
+ }
+ 
+ static void font_store(CellFont* guest_ea, u32 handle, u32 type,
+@@ -226,8 +237,17 @@ s32 cellFontEnd(void)
+     return CELL_OK;
+ }
+ 
+-s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 uniqueId)
++/* cellFontOpenFontFile(library, fontPath, subNum, uniqueId, font): the SDK
++ * order, as titles call it -- MotorStorm Pacific Rift passes the library in r3,
++ * the path in r4 and the CellFont to fill in r7, then uses that r7 struct as
++ * the font in every later call. The old (font, path, subNum, uniqueId) order
++ * took the library for the font, so the real CellFont never got a handle.
++ * The path is a guest path (/dev_hdd1/..., /dev_bdvd/...) and is translated
++ * with the same mapping as every other guest file open (ppu_fs_host_path). */
++s32 cellFontOpenFontFile(CellFontLibrary lib, const char* fontPath, u32 subNum, s32 uniqueId,
++                         CellFont* font)
+ {
++    (void)lib;
+     (void)subNum;
+     (void)uniqueId;
+     fontPath = GUEST_PTR(fontPath, const char*);
+@@ -240,10 +260,12 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
+     if (!slot) return CELL_FONT_ERROR_ALLOCATION_FAILED;
+ 
+     /* Load TTF file */
+-    FILE* f = fopen(fontPath, "rb");
++    char open_path[1024];
++    ppu_fs_host_path(open_path, sizeof open_path, fontPath);
++    FILE* f = fopen(open_path, "rb");
+     if (!f) {
+         slot->in_use = 0;
+-        printf("[cellFont] Cannot open font file: %s\n", fontPath);
++        printf("[cellFont] Cannot open font file: %s (host %s)\n", fontPath, open_path);
+         return CELL_FONT_ERROR_OPEN_FAILED;
+     }
+ 
+@@ -263,8 +285,11 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
+     fclose(f);
+ 
+ #if FONT_HAS_STB
+-    if (stbtt_InitFont(&slot->stb_info, slot->font_data,
+-                       stbtt_GetFontOffsetForIndex(slot->font_data, 0))) {
++    /* GetFontOffsetForIndex returns -1 for data that is not a font, and
++     * InitFont does not check it: it reads at offset -1 and faults. */
++    int font_offset = stbtt_GetFontOffsetForIndex(slot->font_data, 0);
++    if (font_offset >= 0 &&
++        stbtt_InitFont(&slot->stb_info, slot->font_data, font_offset)) {
+         slot->stb_valid = 1;
+     } else {
+         printf("[cellFont] stbtt_InitFont failed for: %s\n", fontPath);
+@@ -277,8 +302,12 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
+     return CELL_OK;
+ }
+ 
+-s32 cellFontOpenFontMemory(CellFont* font, const void* data, u32 dataSize, u32 subNum, s32 uniqueId)
++/* cellFontOpenFontMemory(library, fontAddr, fontSize, subNum, uniqueId, font):
++ * SDK order, as for cellFontOpenFontFile. */
++s32 cellFontOpenFontMemory(CellFontLibrary lib, const void* data, u32 dataSize, u32 subNum,
++                           s32 uniqueId, CellFont* font)
+ {
++    (void)lib;
+     (void)subNum;
+     (void)uniqueId;
+     printf("[cellFont] OpenFontMemory(size=%u)\n", dataSize);
+@@ -294,8 +323,11 @@ s32 cellFontOpenFontMemory(CellFont* font, const void* data, u32 dataSize, u32 s
+     slot->font_data_owned = 0;
+ 
+ #if FONT_HAS_STB
+-    if (stbtt_InitFont(&slot->stb_info, slot->font_data,
+-                       stbtt_GetFontOffsetForIndex(slot->font_data, 0))) {
++    /* GetFontOffsetForIndex returns -1 for data that is not a font, and
++     * InitFont does not check it: it reads at offset -1 and faults. */
++    int font_offset = stbtt_GetFontOffsetForIndex(slot->font_data, 0);
++    if (font_offset >= 0 &&
++        stbtt_InitFont(&slot->stb_info, slot->font_data, font_offset)) {
+         slot->stb_valid = 1;
+     } else {
+         slot->stb_valid = 0;
+@@ -348,9 +380,13 @@ s32 cellFontSetFontOpenMode(u32 openMode)
+     return CELL_OK;
+ }
+ 
+-s32 cellFontCreateRenderer(CellFontLibrary lib, CellFontRenderer* renderer)
++/* cellFontCreateRenderer(library, config, renderer): the handle goes to the
++ * third argument. With the config missing from the prototype it was written
++ * into the title's CellFontRendererConfig instead. */
++s32 cellFontCreateRenderer(CellFontLibrary lib, const void* config, CellFontRenderer* renderer)
+ {
+     (void)lib;
++    (void)config;
+     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
+     if (!renderer) return CELL_FONT_ERROR_INVALID_PARAMETER;
+ 
+@@ -594,16 +630,20 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+ 
+         /* Fill image output if requested */
+         if (image)
+-            font_image_store(image, bw, 1, bw, bh);
++            font_image_store(image, vm_read32(FONT_EA(surface) + SURF_O_BUFFER), hs.widthByte,
++                             hs.pixelSizeByte, dx, dy, bw, bh);
+ 
+         return CELL_OK;
+     }
+ #endif
+ 
+ done:
+-    /* Fallback: empty glyph */
++    /* Fallback: no rasteriser or no glyph -- report the metric box at (x, y)
++     * so the title still gets a sane size, nothing drawn. */
+     if (image) {
+-        font_image_store(image, (s32)hm.width, 1,
++        font_image_store(image, surface ? vm_read32(FONT_EA(surface) + SURF_O_BUFFER) : 0,
++                         hs.widthByte, hs.pixelSizeByte,
++                         (s32)(x + hm.h_bearing_x), (s32)(y - hm.h_bearing_y),
+                          (s32)hm.width, (s32)hm.height);
+     }
+ 
+@@ -614,3 +654,179 @@ s32 cellFontSetupRenderScalePixel(CellFont* font, float w, float h)
+ {
+     return cellFontSetScalePixel(font, w, h);
+ }
++
++/* ---------------------------------------------------------------------------
++ * Functions titles import that had no handler (each was faked as CELL_OK, so a
++ * title read whatever its output structs already held). MotorStorm Pacific
++ * Rift laid out glyph 'A' with a width of 2.7e8 from such a struct and its
++ * glyph-atlas packer never found room for it.
++ * -----------------------------------------------------------------------*/
++
++/* The CellFontLibrary handed back by the library initialisers. Titles treat it
++ * as opaque and only pass it back to cellFont, so it needs to be a stable,
++ * non-zero guest address: a zeroed 256-byte block at the top of the HLE heap
++ * window (the sysPrxForUser heap allocates upward from the window's base, so
++ * the two meet only if those 128 MB are exhausted). */
++#define FONT_LIBRARY_EA (VM_HLE_HEAP_BASE + VM_HLE_HEAP_SIZE - 0x100u)
++
++static u32 font_library_ea(void)
++{
++    static int zeroed = 0;
++    if (!zeroed) { memset(vm_base + FONT_LIBRARY_EA, 0, 0x100); zeroed = 1; }
++    return FONT_LIBRARY_EA;
++}
++
++/* cellFontInitLibraryFreeTypeWithRevision(revisionFlags, config, const CellFontLibrary** lib) */
++s32 cellFontInitLibraryFreeTypeWithRevision(u64 revisionFlags, const void* config, u32* lib)
++{
++    (void)revisionFlags;
++    (void)config;
++    if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
++    if (!lib) return CELL_FONT_ERROR_INVALID_PARAMETER;
++    vm_write32(FONT_EA(lib), font_library_ea());
++    printf("[cellFont] InitLibraryFreeTypeWithRevision -> library 0x%08X\n", FONT_LIBRARY_EA);
++    return CELL_OK;
++}
++
++/* cellFontGetCharGlyphMetrics(font, code, metrics): the font's own scale. This
++ * HLE keeps one scale per font, the same one the render calls use. */
++s32 cellFontGetCharGlyphMetrics(CellFont* font, u32 code, CellFontGlyphMetrics* metrics)
++{
++    if (!metrics) return CELL_FONT_ERROR_INVALID_PARAMETER;
++    CellFontGlyphMetrics h;
++    s32 rc = font_metrics_host(font, code, &h);
++    if (rc == (s32)CELL_OK) font_metrics_store(metrics, &h);
++    static int trace = -1;
++    if (trace < 0) { const char* e = getenv("PS3_FONT_TRACE"); trace = e ? atoi(e) : 0; }
++    if (trace > 0) {
++        trace--;
++        FontSlot* slot = font_get_slot(font);
++        printf("[cellFont] GetCharGlyphMetrics(font=0x%08X code=0x%X) -> 0x%08X w=%g h=%g adv=%g "
++               "(slot %s, scale %gx%g, stb %d)\n", FONT_EA(font), code, (u32)rc, h.width, h.height,
++               h.h_advance, slot ? "ok" : "none", slot ? slot->scale_x : 0.0, slot ? slot->scale_y : 0.0,
++#if FONT_HAS_STB
++               slot ? slot->stb_valid : -1
++#else
++               -1
++#endif
++               );
++    }
++    return rc;
++}
++
++/* cellFontGetKerning(font, preCode, code, CellFontKerning* {float offsetX, offsetY}) */
++s32 cellFontGetKerning(CellFont* font, u32 preCode, u32 code, void* kerning)
++{
++    if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
++    if (!kerning) return CELL_FONT_ERROR_INVALID_PARAMETER;
++    FontSlot* slot = font_get_slot(font);
++    if (!slot) return CELL_FONT_ERROR_INVALID_PARAMETER;
++    float dx = 0.0f;
++#if FONT_HAS_STB
++    if (slot->stb_valid && preCode)
++        dx = (float)stbtt_GetCodepointKernAdvance(&slot->stb_info, (int)preCode, (int)code)
++             * font_get_stb_scale(slot);
++#else
++    (void)preCode; (void)code;
++#endif
++    vm_write_f32(FONT_EA(kerning) + 0, dx);
++    vm_write_f32(FONT_EA(kerning) + 4, 0.0f);
++    return CELL_OK;
++}
++
++/* cellFontRenderSurfaceInit(surface, buffer, bufferWidthByte, pixelSizeByte, w, h).
++ * Guest layout: buffer, widthByte, pixelSizeByte, width, height (the SURF_O_*
++ * offsets font_surface_load reads), then the scissor box x0, y0, x1, y1 at
++ * +0x14..+0x20, initialised to the whole surface. */
++enum { SURF_O_SCISSOR_X0 = 20, SURF_O_SCISSOR_Y0 = 24, SURF_O_SCISSOR_X1 = 28, SURF_O_SCISSOR_Y1 = 32 };
++
++void cellFontRenderSurfaceInit(CellFontRenderSurface* surface, void* buffer, s32 bufferWidthByte,
++                               s32 pixelSizeByte, s32 w, s32 h)
++{
++    u32 ea = FONT_EA(surface);
++    if (!ea) return;
++    vm_write32(ea + SURF_O_BUFFER,    FONT_EA(buffer));
++    vm_write32(ea + SURF_O_WIDTHBYTE, (u32)bufferWidthByte);
++    vm_write32(ea + SURF_O_PIXELSIZE, (u32)pixelSizeByte);
++    vm_write32(ea + SURF_O_WIDTH,     (u32)w);
++    vm_write32(ea + SURF_O_HEIGHT,    (u32)h);
++    vm_write32(ea + SURF_O_SCISSOR_X0, 0);
++    vm_write32(ea + SURF_O_SCISSOR_Y0, 0);
++    vm_write32(ea + SURF_O_SCISSOR_X1, (u32)w);
++    vm_write32(ea + SURF_O_SCISSOR_Y1, (u32)h);
++}
++
++/* cellFontRenderSurfaceSetScissor(surface, x0, y0, w, h), clipped to the surface. */
++void cellFontRenderSurfaceSetScissor(CellFontRenderSurface* surface, s32 x0, s32 y0, u32 w, u32 h)
++{
++    u32 ea = FONT_EA(surface);
++    if (!ea) return;
++    s32 sw = (s32)vm_read32(ea + SURF_O_WIDTH), sh = (s32)vm_read32(ea + SURF_O_HEIGHT);
++    s32 x1 = x0 + (s32)w, y1 = y0 + (s32)h;
++    if (x0 < 0) x0 = 0;
++    if (y0 < 0) y0 = 0;
++    if (x1 > sw) x1 = sw;
++    if (y1 > sh) y1 = sh;
++    if (x1 < x0) x1 = x0;
++    if (y1 < y0) y1 = y0;
++    vm_write32(ea + SURF_O_SCISSOR_X0, (u32)x0);
++    vm_write32(ea + SURF_O_SCISSOR_Y0, (u32)y0);
++    vm_write32(ea + SURF_O_SCISSOR_X1, (u32)x1);
++    vm_write32(ea + SURF_O_SCISSOR_Y1, (u32)y1);
++}
++
++/* cellFontSetupRenderScalePoint(font, w, h): points at the default 72 dpi, so
++ * one point is one pixel (there is no cellFontSetResolutionDpi in this HLE). */
++s32 cellFontSetupRenderScalePoint(CellFont* font, float w, float h)
++{
++    return cellFontSetScalePixel(font, w, h);
++}
++
++/* ---------------------------------------------------------------------------
++ * Float arguments. The PPU ABI passes floats in f1, f2, ...; the generic HLE
++ * call only forwards r3..r10, so through a plain C prototype these arrived as
++ * garbage (a font scale of whatever was in xmm0/xmm1). Context handlers read
++ * the FPRs; they are matched before the generated table.
++ * -----------------------------------------------------------------------*/
++#define FONT_F(n) ((float)ctx->fpr[n])
++static void hle_font_set_scale_pixel(ppu_context* ctx)
++{ ctx->gpr[3] = (u64)(s64)cellFontSetScalePixel((CellFont*)(uintptr_t)(u32)ctx->gpr[3], FONT_F(1), FONT_F(2)); }
++static void hle_font_setup_render_scale_pixel(ppu_context* ctx)
++{ ctx->gpr[3] = (u64)(s64)cellFontSetupRenderScalePixel((CellFont*)(uintptr_t)(u32)ctx->gpr[3], FONT_F(1), FONT_F(2)); }
++static void hle_font_setup_render_scale_point(ppu_context* ctx)
++{ ctx->gpr[3] = (u64)(s64)cellFontSetupRenderScalePoint((CellFont*)(uintptr_t)(u32)ctx->gpr[3], FONT_F(1), FONT_F(2)); }
++static void hle_font_set_effect_weight(ppu_context* ctx)
++{ ctx->gpr[3] = (u64)(s64)cellFontSetEffectWeight((CellFont*)(uintptr_t)(u32)ctx->gpr[3], FONT_F(1)); }
++static void hle_font_set_effect_slant(ppu_context* ctx)
++{ ctx->gpr[3] = (u64)(s64)cellFontSetEffectSlant((CellFont*)(uintptr_t)(u32)ctx->gpr[3], FONT_F(1)); }
++/* cellFontRenderCharGlyphImage(font, code, surface, float x, float y, metrics, transInfo).
++ * In the 64-bit PowerPC ABI each float argument still occupies a GPR slot: x and
++ * y travel in f1/f2 while r6/r7 go unused, so metrics is r8 and transInfo r9
++ * (observed: r6 = r7 = 0x48 junk, r8/r9 stack buffers). */
++static void hle_font_render_char_glyph_image(ppu_context* ctx)
++{
++    ctx->gpr[3] = (u64)(s64)cellFontRenderCharGlyphImage(
++        (CellFont*)(uintptr_t)(u32)ctx->gpr[3], (u32)ctx->gpr[4],
++        (CellFontRenderSurface*)(uintptr_t)(u32)ctx->gpr[5], FONT_F(1), FONT_F(2),
++        (CellFontGlyphMetrics*)(uintptr_t)(u32)ctx->gpr[8],
++        (CellFontGlyphImage*)(uintptr_t)(u32)ctx->gpr[9]);
++}
++#undef FONT_F
++
++void cellfont_register_ctx(void)
++{
++    extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
++    ps3_hle_register_ctx(0x297F0E93u, "cellFontSetScalePixel",         hle_font_set_scale_pixel);
++    ps3_hle_register_ctx(0x227E1E3Cu, "cellFontSetupRenderScalePixel", hle_font_setup_render_scale_pixel);
++    ps3_hle_register_ctx(0x4D19C631u, "cellFontSetupRenderScalePoint", hle_font_setup_render_scale_point);
++    ps3_hle_register_ctx(0x25253FE4u, "cellFontSetEffectWeight",       hle_font_set_effect_weight);
++    ps3_hle_register_ctx(0x8657C8F5u, "cellFontSetEffectSlant",        hle_font_set_effect_slant);
++    ps3_hle_register_ctx(0x88BE4799u, "cellFontRenderCharGlyphImage",  hle_font_render_char_glyph_image);
++}
++
++/* cellFontEndLibrary(library): nothing is held per library in this HLE. */
++s32 cellFontEndLibrary(CellFontLibrary lib)
++{
++    (void)lib;
++    return CELL_OK;
++}
+diff --git a/libs/font/cellFont.h b/libs/font/cellFont.h
+index 6a107a2f..79922c40 100644
+--- a/libs/font/cellFont.h
++++ b/libs/font/cellFont.h
+@@ -127,14 +127,16 @@ s32 cellFontInit(const CellFontConfig* config);
+ s32 cellFontInitializeWithRevision(u64 revisionFlags, const CellFontConfig* config);
+ s32 cellFontEnd(void);
+ 
+-s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 uniqueId);
+-s32 cellFontOpenFontMemory(CellFont* font, const void* data, u32 dataSize, u32 subNum, s32 uniqueId);
++s32 cellFontOpenFontFile(CellFontLibrary lib, const char* fontPath, u32 subNum, s32 uniqueId,
++                         CellFont* font);
++s32 cellFontOpenFontMemory(CellFontLibrary lib, const void* data, u32 dataSize, u32 subNum,
++                           s32 uniqueId, CellFont* font);
+ s32 cellFontOpenFontset(CellFontLibrary lib, CellFontType* fontType, CellFont* font);
+ s32 cellFontCloseFont(CellFont* font);
+ 
+ s32 cellFontSetFontOpenMode(u32 openMode);
+ 
+-s32 cellFontCreateRenderer(CellFontLibrary lib, CellFontRenderer* renderer);
++s32 cellFontCreateRenderer(CellFontLibrary lib, const void* config, CellFontRenderer* renderer);
+ s32 cellFontDestroyRenderer(CellFontRenderer renderer);
+ s32 cellFontBindRenderer(CellFont* font, CellFontRenderer renderer);
+ s32 cellFontUnbindRenderer(CellFont* font);
+diff --git a/libs/font/tests/test_font_hle_args.c b/libs/font/tests/test_font_hle_args.c
+new file mode 100644
+index 00000000..171231bc
+--- /dev/null
++++ b/libs/font/tests/test_font_hle_args.c
+@@ -0,0 +1,156 @@
++/* cellFont argument handling, as titles call it.
++ *  - Float arguments travel in f1/f2: the context handlers must use them, not
++ *    whatever a plain C prototype would read from r4/r5.
++ *  - OpenFontMemory/OpenFontFile take (library, ..., font) and fill the font
++ *    passed LAST; CreateRenderer writes the handle to its THIRD argument.
++ *  - The previously unregistered imports (InitLibraryFreeTypeWithRevision,
++ *    GetCharGlyphMetrics, GetKerning, RenderSurfaceInit/SetScissor,
++ *    SetupRenderScalePoint) write real results.
++ * The font bytes are not a valid TrueType file, so metrics take the HLE's
++ * scale-based fallback: deterministic, and exactly what the scale controls. */
++#include "../cellFont.c"
++
++#include <assert.h>
++#include <sys/mman.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active = 0;
++uint32_t g_ww_lo = 0, g_ww_hi = 0;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++int  spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t addr) { (void)addr; }
++void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
++void ppu_fs_host_path(char* out, size_t cap, const char* guest) { snprintf(out, cap, "%s", guest); }
++
++static struct { uint32_t nid; void (*fn)(ppu_context*); } s_ctx[16];
++static int s_nctx;
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*))
++{
++    (void)name;
++    s_ctx[s_nctx].nid = nid; s_ctx[s_nctx].fn = fn; s_nctx++;
++}
++static void (*ctx_fn(uint32_t nid))(ppu_context*)
++{
++    for (int i = 0; i < s_nctx; i++) if (s_ctx[i].nid == nid) return s_ctx[i].fn;
++    return 0;
++}
++static float rdf(uint32_t ea) { return vm_read_f32(ea); }
++static int near(float a, float b) { return fabsf(a - b) < 1e-4f; }
++
++enum { LIBOUT = 0x1000, CONFIG = 0x1100, RENDERER = 0x1200, FONT = 0x2000, DATA = 0x3000,
++       METRICS = 0x4000, KERN = 0x4100, SURF = 0x5000, BUF = 0x6000 };
++
++int main(void)
++{
++    vm_base = mmap(NULL, 0x60000000u, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    assert(vm_base != MAP_FAILED);
++    ppu_vm_size = 0x60000000u;
++
++    cellfont_register_ctx();
++    assert(ctx_fn(0x297F0E93u) && ctx_fn(0x227E1E3Cu) && ctx_fn(0x4D19C631u));
++    assert(ctx_fn(0x25253FE4u) && ctx_fn(0x8657C8F5u));
++
++    assert(cellFontInit(NULL) == CELL_OK);
++
++    /* library out-pointer is the third argument */
++    assert(cellFontInitLibraryFreeTypeWithRevision(0x30, (void*)(uintptr_t)CONFIG,
++                                                   (u32*)(uintptr_t)LIBOUT) == CELL_OK);
++    const u32 lib = vm_read32(LIBOUT);
++    assert(lib == FONT_LIBRARY_EA && lib != 0);
++
++    /* renderer handle goes to the third argument; the config is left alone */
++    vm_write32(CONFIG, 0xC0FFEE00u);
++    assert(cellFontCreateRenderer(lib, (void*)(uintptr_t)CONFIG,
++                                  (CellFontRenderer*)(uintptr_t)RENDERER) == CELL_OK);
++    assert(vm_read32(CONFIG) == 0xC0FFEE00u);
++    assert(vm_read32(RENDERER) < CELL_FONT_MAX_RENDERERS);
++
++    /* the font filled in is the LAST argument */
++    vm_write32(FONT, 0xFFFFFFFFu);
++    memset(vm_base + DATA, 0, 64);      /* not a TrueType file: zero tables, so stb rejects it cleanly */
++    assert(cellFontOpenFontMemory(lib, (void*)(uintptr_t)DATA, 64, 0, 1,
++                                  (CellFont*)(uintptr_t)FONT) == CELL_OK);
++    assert(vm_read32(FONT + 0) < CELL_FONT_MAX_OPENED);
++
++    /* SetScalePixel through its context handler: f1/f2 carry the scale,
++     * r4/r5 hold junk a plain prototype would have used. */
++    ppu_context ctx;
++    memset(&ctx, 0, sizeof ctx);
++    ctx.gpr[3] = FONT; ctx.gpr[4] = 0x1043D860u; ctx.gpr[5] = 0x012CB7ACu;
++    ctx.fpr[1] = 24.0; ctx.fpr[2] = 32.0;
++    ctx_fn(0x297F0E93u)(&ctx);
++    assert((u32)ctx.gpr[3] == CELL_OK);
++    assert(near(rdf(FONT + 8), 24.0f) && near(rdf(FONT + 12), 32.0f));
++
++    /* GetCharGlyphMetrics reflects that scale (fallback metrics) */
++    vm_write32(METRICS, 0x4D80EAEAu);   /* the garbage width a title read before */
++    assert(cellFontGetCharGlyphMetrics((CellFont*)(uintptr_t)FONT, 'A',
++                                       (CellFontGlyphMetrics*)(uintptr_t)METRICS) == CELL_OK);
++    assert(near(rdf(METRICS + 0), 24.0f * 0.6f));   /* width */
++    assert(near(rdf(METRICS + 4), 32.0f * 0.8f));   /* height */
++    assert(near(rdf(METRICS + 16), 24.0f * 0.6f));  /* h_advance */
++
++    /* SetupRenderScalePoint (72 dpi: points == pixels) through its handler */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.gpr[3] = FONT; ctx.fpr[1] = 10.0; ctx.fpr[2] = 12.0;
++    ctx_fn(0x4D19C631u)(&ctx);
++    assert((u32)ctx.gpr[3] == CELL_OK);
++    assert(near(rdf(FONT + 8), 10.0f) && near(rdf(FONT + 12), 12.0f));
++
++    /* effect weight/slant through their handlers */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.gpr[3] = FONT; ctx.fpr[1] = 1.25;
++    ctx_fn(0x25253FE4u)(&ctx);
++    assert((u32)ctx.gpr[3] == CELL_OK && near(s_fonts[vm_read32(FONT)].effect_weight, 1.25f));
++    ctx.gpr[3] = FONT; ctx.fpr[1] = 0.2;
++    ctx_fn(0x8657C8F5u)(&ctx);
++    assert((u32)ctx.gpr[3] == CELL_OK && near(s_fonts[vm_read32(FONT)].effect_slant, 0.2f));
++
++    /* kerning is written (zero without a real font) */
++    vm_write32(KERN, 0xFFFFFFFFu); vm_write32(KERN + 4, 0xFFFFFFFFu);
++    assert(cellFontGetKerning((CellFont*)(uintptr_t)FONT, 'A', 'V', (void*)(uintptr_t)KERN) == CELL_OK);
++    assert(near(rdf(KERN), 0.0f) && near(rdf(KERN + 4), 0.0f));
++
++    /* render surface: fields, full-surface scissor, then a clipped scissor */
++    cellFontRenderSurfaceInit((CellFontRenderSurface*)(uintptr_t)SURF, (void*)(uintptr_t)BUF,
++                              256, 1, 256, 64);
++    assert(vm_read32(SURF + 0) == BUF && vm_read32(SURF + 4) == 256 && vm_read32(SURF + 8) == 1);
++    assert(vm_read32(SURF + 12) == 256 && vm_read32(SURF + 16) == 64);
++    assert(vm_read32(SURF + 28) == 256 && vm_read32(SURF + 32) == 64);
++    cellFontRenderSurfaceSetScissor((CellFontRenderSurface*)(uintptr_t)SURF, 200, -5, 100, 20);
++    assert(vm_read32(SURF + 20) == 200 && vm_read32(SURF + 24) == 0);
++    assert(vm_read32(SURF + 28) == 256 && vm_read32(SURF + 32) == 15);
++
++    /* RenderCharGlyphImage as titles call it: x/y in f1/f2, r6/r7 unused
++     * (junk), metrics in r8, CellFontImageTransInfo in r9. The scale is 10x12
++     * from SetupRenderScalePoint above; no rasteriser -> metric-box fallback. */
++    assert(ctx_fn(0x88BE4799u));
++    enum { TRANS = 0x4200, RMETRICS = 0x4300 };
++    for (uint32_t o = 0; o < 0x18; o += 4) vm_write32(TRANS + o, 0x4D80EAEAu);
++    memset(&ctx, 0, sizeof ctx);
++    ctx.gpr[3] = FONT; ctx.gpr[4] = 'A'; ctx.gpr[5] = SURF;
++    ctx.gpr[6] = 0x48; ctx.gpr[7] = 0x48;          /* the slots the floats occupy */
++    ctx.gpr[8] = RMETRICS; ctx.gpr[9] = TRANS;
++    ctx.fpr[1] = 4.0; ctx.fpr[2] = 20.0;
++    ctx_fn(0x88BE4799u)(&ctx);
++    assert((u32)ctx.gpr[3] == CELL_OK);
++    assert(near(rdf(RMETRICS + 0), 10.0f * 0.6f) && near(rdf(RMETRICS + 4), 12.0f * 0.8f));
++    assert(vm_read32(TRANS + 8)  == (u32)(10.0f * 0.6f));   /* imageWidth  */
++    assert(vm_read32(TRANS + 12) == (u32)(12.0f * 0.8f));   /* imageHeight */
++    assert(vm_read32(TRANS + 4)  == 256 && vm_read32(TRANS + 20) == 256);   /* pitches */
++    assert(vm_read32(TRANS + 16) == BUF);                   /* Surface */
++    {   /* Image = surface + (y - bearingY) * pitch + (x + bearingX) */
++        const u32 dx = (u32)(s32)(4.0f + 0.0f), dy = (u32)(s32)(20.0f - 12.0f * 0.7f);
++        assert(vm_read32(TRANS + 0) == BUF + dy * 256 + dx);
++    }
++    assert(vm_read32(0x48) == 0);   /* nothing written through the junk slots */
++
++    assert(cellFontEndLibrary(lib) == CELL_OK);
++
++    printf("test_font_hle_args: PASS\n");
++    return 0;
++}
+diff --git a/libs/font/tests/test_font_initialize_with_revision.c b/libs/font/tests/test_font_initialize_with_revision.c
+index 9ef5a4e0..3ee5cd6e 100644
+--- a/libs/font/tests/test_font_initialize_with_revision.c
++++ b/libs/font/tests/test_font_initialize_with_revision.c
+@@ -23,6 +23,10 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ void spu_coh_notify_write(uint32_t addr) { (void)addr; }
+ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
++/* cellFont.c now maps guest font paths like ppu_fs does and registers its
++ * float-argument context handlers; neither is on this test's path. */
++void ppu_fs_host_path(char* out, size_t cap, const char* guest) { snprintf(out, cap, "%s", guest); }
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*)) { (void)nid; (void)name; (void)fn; }
+ 
+ #define FONT_TYPE 0x1000u
+ #define FONT_OUT  0x2000u
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 76fc1973..e38e3f9f 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -1257,3 +1257,12 @@ extern "C" void ppu_fs_register(void)
+     ps3_hle_register_ctx(0x4CEF342Eu, "cellFsAioWrite",  cellFsAioWrite);
+     ps3_hle_register_ctx(0x7F13FC8Cu, "cellFsAioCancel", cellFsAioCancel);
+ }
++
++/* The guest -> host path mapping every PPU file open uses (mount prefixes,
++ * /dev_hdd0 update dir, /dev_hdd1 cache, PS3_GAME fallback), for HLE modules
++ * that open guest files themselves -- cellFont's OpenFontFile among them, which
++ * otherwise handed "/dev_hdd1/..." to the host fopen. */
++extern "C" void ppu_fs_host_path(char* out, size_t cap, const char* guest)
++{
++    host_path(out, cap, guest);
++}
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 01ff75c8..64a34c27 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -655,6 +655,7 @@ extern "C" void np_score_register_ctx(void);   /* libs/network/sceNpScore.c */
+ extern "C" void cellSpurs_register_ctx_handlers(void); /* libs/spurs/cellSpurs.c */
+ extern "C" void cellSaveData_register_ctx_handlers(void); /* libs/system/cellSaveData.c */
+ extern "C" void avconf_register_ctx(void);     /* libs/misc/cellAvconfExt.c */
++extern "C" void cellfont_register_ctx(void);   /* libs/font/cellFont.c: float args in f1/f2 */
+ static uint32_t g_net_errno_ea = 0;
+ static void hle_net_errno_loc(ppu_context* ctx)
+ {
+@@ -993,6 +994,7 @@ extern "C" void ppu_sysprx_register(void)
+     cellSpurs_register_ctx_handlers();
+     /* cellVideoOutSetGamma's float argument is in f1. */
+     avconf_register_ctx();
++    cellfont_register_ctx();
+     /* sys_net offline model (NIDs from PSL1GHT libnet exports). Covers every
+      * sys_net NID LBP imports so none fall to the unresolved-NID default. */
+     ps3_hle_register_ctx(0x6005CDE1u, "_sys_net_errno_loc",     hle_net_errno_loc);
+diff --git a/tools/test_font_hle_args.py b/tools/test_font_hle_args.py
+new file mode 100644
+index 00000000..64903498
+--- /dev/null
++++ b/tools/test_font_hle_args.py
+@@ -0,0 +1,21 @@
++"""cellFont argument handling: float args via f1/f2, SDK argument order, previously missing imports."""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: uses mmap for a sparse guest arena')
++    raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]
++with tempfile.TemporaryDirectory(prefix='font-hle-args-') as tmp:
++    binary = Path(tmp) / 'test_font_hle_args'
++    for src in ['test_font_hle_args.c', 'test_font_initialize_with_revision.c']:
++        binary = Path(tmp) / Path(src).stem
++        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-UNDEBUG', '-I' + str(root / 'include'),
++                        str(root / 'libs/font/tests' / src), '-lm', '-o', str(binary)], check=True)
++        result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
++        print((result.stdout.strip().splitlines() or [''])[-1] or src + ': (no output)')
++        if result.returncode:
++            print(result.stderr[-2000:])
++            raise SystemExit(src + ': FAIL')
