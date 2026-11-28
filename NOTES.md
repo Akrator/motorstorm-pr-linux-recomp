@@ -259,3 +259,31 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
 - Helpers C (firmware wid lookup) and D (PARAM.SFO title ID) were launched in worktrees `ps3recomp-wid-lookup` and
   `ps3recomp-titleid`. Check their branches (fix/firmware-wid-lookup, fix/param-sfo-titleid) and the patches in the scratchpad
   (helperC/, helperD/). Review, cherry-pick onto motorstorm-local, run the suite, export as patches 0006/0007.
+
+### Session: DSP modules relocatable + helpers C/D (patches 0006-0008)
+- **MultiStream crash, cause found:** the SPU task copies a 12 KB bundle of position-independent DSP modules
+  (mstream_dsp_*.pic code segments, vaddr 0x80) from heap memory into LS (e.g. 0x35F00) and calls into them.
+  Identified by searching the logged LS words: filter at bundle+0x2880, entry 0x38790.
+- **Toolkit (patch 0006):** `spu_overlay_register_embedded_reloc(code, span, canon, image_id)` in
+  runtime/spu/spu_channels.c: a module found by its code bytes at any 16-byte-aligned offset of a GET, verified over the
+  whole span, mapped as relocatable resident code. Test `tools/test_spu_overlay_embedded.py`.
+- **Port:** `tools/lift_pic_modules.py` (committed; its output `spu/pic_lifted/` embeds game code, so it's ignored and
+  symlinked into `port/spu/`) lifts all 17 modules with `--reloc` at canon 0x20080, adding entry points: vaddr+0x10 (0x90)
+  plus each first instruction after a `bi $lr`. `port/CMakeLists.txt` picks up `spu/pic_register.c`.
+  Regenerate: `python tools/lift_pic_modules.py --ps3recomp ../ps3recomp --images spu/images --out spu/pic_lifted`.
+- Some entry points are still missed (e.g. multi_compressor_TD +0xBF0), and the extra starts make aux_send/i3dl2/reverb
+  lift 20/1/4 data words as code (harmless if never reached). **Run with `SPU_INTERP_UNLIFTED=1`**: unlifted targets that
+  hold code are interpreted and rejoin lifted code (e.g. 0x36E70 → lifted 0x36F38).
+- **Remaining MultiStream stop:** the task now halts on a zero word at LS **0x19800**: `synthesised stop 0x0000`.
+  0x19800 is the target of a separate 0x200-byte GET from the heap (another runtime-loaded code piece). Check that GET's
+  timing (`SPU_DMATRACE=283218738`) and whether it is overwritten or not yet loaded when called. The handshake is still
+  answered only 9 times.
+- **Helper C (patch 0007):** the firmware lookup itself was fine. The SPU task builds the waiter id from SpursKernelContext
+  `wklCurrentId` (LS 0x1DC), which `spurs_pm_build_context` never wrote (always 0). It now writes 0x1DC (wid) and
+  0x1D8 (uniqueId). **Result:** the firmware wake succeeds; the port bridge no longer fires (0 fallbacks, 16 pushes OK).
+  The bridge stays as a logged fallback.
+- **Helper D (patch 0008):** cellGame reads TITLE_ID/TITLE/VERSION/... from `<vfs>/PS3_GAME/PARAM.SFO` (robust parser,
+  sanitizer test); precedence `cellGame_set_title_id` > `$PS3_TITLE_ID` > SFO > BLES00000. **Result:**
+  `titleId='BCES00129'`. Cache/save paths move to BCES00129. GetParamInt now returns real values
+  (PARENTAL_LEVEL 7, RESOLUTION 55, SOUND_FORMAT 791).
+- Toolkit `motorstorm-local` = patches 0001-0008; suite 194/194.

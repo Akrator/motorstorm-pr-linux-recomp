@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Lift MotorStorm Pacific Rift's MultiStream DSP modules (mstream_dsp_*.pic) as
+relocatable SPU code and generate their registration.
+
+The MultiStream SPU task copies several of these position-independent modules
+into one heap buffer and streams it into its local store as a single GET, then
+calls into them (e.g. mstream_dsp_filter at LS 0x38790). Each module is lifted
+once at a canonical base with spu_lifter.py --reloc and registered by its code
+bytes with spu_overlay_register_embedded_reloc(), so the runtime finds it
+wherever it lands in a transfer.
+
+Inputs : the extracted SPU ELFs (work/spu/images, from extract_spu_images.py).
+Output : <out>/pic_<NN>/spu_recomp.{c,h} and <out>/pic_register.c.
+The output embeds game code; it belongs in a gitignored directory, never in a
+repository.
+
+Usage: python lift_pic_modules.py --ps3recomp <dir> --images <dir> --out <dir>
+"""
+import argparse
+import glob
+import os
+import struct
+import subprocess
+import sys
+
+CANON_BASE = 0x20000          # LS base the lift assumes for virtual address 0
+IMAGE_ID_BASE = 0x50490000    # 'PI' + module number: distinct from every other image id
+
+
+def code_segment(elf):
+    entry = struct.unpack(">I", elf[24:28])[0]
+    phoff = struct.unpack(">I", elf[28:32])[0]
+    phentsize, phnum = struct.unpack(">HH", elf[42:46])
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        ptype, off, vaddr, _paddr, filesz, _memsz, flags, _align = struct.unpack(">8I", elf[o:o + 32])
+        if ptype == 1 and flags & 1 and filesz:
+            return entry, off, vaddr, filesz
+    raise ValueError("no executable PT_LOAD")
+
+
+def function_starts(code, vaddr):
+    """Every function start a caller might branch to: the first instruction that
+    is not a nop/lnop after each `bi $lr` (0x35000000). The modules hand their
+    entry points out at run time (MultiStream calls mstream_dsp_filter at +0x3D0,
+    not only at e_entry), so the ELF entry plus reachable calls is not enough."""
+    words = [struct.unpack(">I", code[i:i + 4])[0] for i in range(0, len(code) - 3, 4)]
+    nops = {0x40200000, 0x00200000}
+    starts = set()
+    for i, w in enumerate(words):
+        if w == 0x35000000:
+            j = i + 1
+            while j < len(words) and words[j] in nops:
+                j += 1
+            if j < len(words):
+                starts.add(vaddr + 4 * j)
+    # The code right after the 16-byte header (vaddr + 0x10, i.e. 0x90) is
+    # itself a call target: in the modules whose e_entry is 0x98 it is a
+    # `bi $lr` stub the engine calls (seen at LS 0x35F10).
+    starts.add(vaddr + 0x10)
+    return sorted(starts)
+
+
+def module_name(elf):
+    """The .note.spu_name text, e.g. mstream_dsp_filter.pic, or ''."""
+    i = elf.find(b"mstream_dsp_")
+    if i < 0:
+        return ""
+    j = i
+    while j < len(elf) and 0x20 <= elf[j] < 0x7F:
+        j += 1
+    return elf[i:j].decode("ascii")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ps3recomp", required=True)
+    ap.add_argument("--images", required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    tools = os.path.join(a.ps3recomp, "tools")
+    os.makedirs(a.out, exist_ok=True)
+
+    modules = []
+    for path in sorted(glob.glob(os.path.join(a.images, "spu_*_at_*.elf"))):
+        elf = open(path, "rb").read()
+        name = module_name(elf)
+        if not name:
+            continue
+        num = int(os.path.basename(path)[4:8])
+        entry, off, vaddr, filesz = code_segment(elf)
+        code = elf[off:off + filesz]
+        canon = CANON_BASE + vaddr
+        d = os.path.join(a.out, "pic_%02d" % num)
+        os.makedirs(d, exist_ok=True)
+        raw = os.path.join(d, "code.bin")
+        wrapped = os.path.join(d, "code.elf")
+        open(raw, "wb").write(code)
+        subprocess.run([sys.executable, os.path.join(tools, "wrap_spu_elf.py"), raw,
+                        "--base", hex(canon), "--entry", hex(CANON_BASE + entry), "--out", wrapped],
+                       check=True, stdout=subprocess.DEVNULL)
+        prefix = "pic%02d_" % num
+        extra = ",".join(hex(CANON_BASE + a) for a in function_starts(code, vaddr))
+        cmd = [sys.executable, os.path.join(tools, "spu_lifter.py"), wrapped,
+               "--auto-functions", wrapped, "--reloc", "--symbol-prefix", prefix, "-o", d]
+        if extra:
+            cmd += ["--extra-funcs", extra]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            sys.stderr.write(r.stdout + r.stderr)
+            raise SystemExit("lift failed for " + name)
+        unsupported = open(os.path.join(d, "spu_recomp.c")).read().count("spu_unsupported(")
+        modules.append((num, name, prefix, canon, code))
+        print("%-36s pic_%02d canon=0x%05X span=0x%04X entry=0x%05X unsupported=%d"
+              % (name, num, canon, filesz, CANON_BASE + entry, unsupported))
+
+    with open(os.path.join(a.out, "pic_register.c"), "w") as f:
+        f.write("/* Generated by work/tools/lift_pic_modules.py -- embeds game code; do not commit. */\n")
+        f.write("#include <stdint.h>\n\n")
+        f.write("extern void spu_begin_image(int image_id);\n")
+        f.write("extern int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span,\n"
+                "                                               uint32_t canon, int image_id);\n")
+        for num, name, prefix, canon, code in modules:
+            f.write("extern void %sspu_recomp_register(void);\n" % prefix)
+        for num, name, prefix, canon, code in modules:
+            f.write("\n/* %s */\nstatic const uint8_t pic%02d_code[%d] = {" % (name, num, len(code)))
+            for i, b in enumerate(code):
+                f.write(("\n    " if i % 16 == 0 else "") + "0x%02X," % b)
+            f.write("\n};\n")
+        f.write("\n__attribute__((constructor)) static void pic_modules_register(void)\n{\n")
+        for num, name, prefix, canon, code in modules:
+            iid = IMAGE_ID_BASE + num
+            f.write("    spu_begin_image(%d); %sspu_recomp_register();\n" % (iid, prefix))
+            f.write("    spu_overlay_register_embedded_reloc(pic%02d_code, %d, 0x%X, %d);\n"
+                    % (num, len(code), canon, iid))
+        f.write("    spu_begin_image(0);\n}\n")
+    print("wrote %d modules + pic_register.c to %s" % (len(modules), a.out))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,760 @@
+From fcbc706c08f51a857377889301425a948c735c23 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:54:05 +0100
+Subject: [PATCH] cellGame: read the title id and GetParam values from the
+ disc's PARAM.SFO
+
+The title id stayed on the "BLES00000" placeholder unless the port runner
+called cellGame_init_from_paramsfo(), which the shipping runners do not, so
+BootCheck/DataCheck, GetParamString(TITLE_ID), the cache id and save names
+all used the wrong id. cellGame now finds <vfs root>/PS3_GAME/PARAM.SFO
+(also <root>/../PARAM.SFO and <root>/PARAM.SFO; root = ppu_vfs_root, else
+$PS3_VFS_ROOT) on first use and serves TITLE_ID, TITLE, VERSION,
+PS3_SYSTEM_VER, APP_VER, CATEGORY and the PARENTAL_LEVEL / RESOLUTION /
+SOUND_FORMAT ints (GetParamInt answered 0 for these before).
+
+Title id precedence: cellGame_set_title_id() > $PS3_TITLE_ID (new) >
+PARAM.SFO > "BLES00000".
+
+The parser validates magic, version 1.1, table order and bounds, key NUL
+termination, data_len <= data_max, the format (utf8 / utf8-S / int32 of
+length 4); a bad header drops the whole file, a bad entry is skipped, and
+nothing is read past the end.
+
+tools/test_game_param_sfo.py builds a synthetic SFO (ABCD12345) and checks
+discovery, env/explicit overrides and malformed/truncated files, under
+ASan/UBSan where available.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/system/cellGame.c                  | 298 +++++++++++++++++-------
+ libs/system/cellGame.h                  |   4 +-
+ libs/system/tests/test_game_param_sfo.c | 229 ++++++++++++++++++
+ tools/test_game_param_sfo.py            |  48 ++++
+ 4 files changed, 492 insertions(+), 87 deletions(-)
+ create mode 100644 libs/system/tests/test_game_param_sfo.c
+ create mode 100644 tools/test_game_param_sfo.py
+
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index 538c61df..1b14dbb9 100644
+--- a/libs/system/cellGame.c
++++ b/libs/system/cellGame.c
+@@ -209,13 +209,6 @@ static s32 content_free_kb_reported(void)
+  * Configuration
+  * -----------------------------------------------------------------------*/
+ 
+-void cellGame_set_title_id(const char* title_id)
+-{
+-    if (!title_id) return;
+-    strncpy(s_title_id, title_id, sizeof(s_title_id) - 1);
+-    s_title_id[sizeof(s_title_id) - 1] = '\0';
+-}
+-
+ void cellGame_set_title(const char* title)
+ {
+     if (!title) return;
+@@ -226,8 +219,10 @@ void cellGame_set_title(const char* title)
+ /* The game's display name, straight from PARAM.SFO's TITLE. The boot harness
+  * uses this for the window caption -- it used to hardcode another title's name,
+  * which is confusing the moment you run two ports side by side. */
++static void params_ensure(void);
+ const char* cellGame_get_title(void)
+ {
++    params_ensure();
+     return s_title;
+ }
+ 
+@@ -244,108 +239,233 @@ void cellGame_set_content_path(const char* path)
+  * -----------------------------------------------------------------------*/
+ 
+ /* ---------------------------------------------------------------------------
+- * PARAM.SFO -> title id (2026-06-21): the ROBUST fix for title-id paths.
++ * PARAM.SFO -> title id and the other GetParam values.
+  *
+- * Root cause of the /dev_hdd0/game/BLES00000 bug: s_title_id was a hardcoded
+- * placeholder and cellGame_set_title_id() was never called, so EVERY title-id
+- * path (cellGameContentPermit/BootCheck/DataCheck/web + cellDiscGameGetBootDiscInfo)
+- * used the wrong id. Fix: read the real id from the game's PARAM.SFO once at boot
+- * (main.cpp -> cellGame_init_from_paramsfo) so it's correct for ANY title.
++ * s_title_id starts as the placeholder "BLES00000". Every title-id path
++ * (BootCheck/DataCheck/ContentPermit/web path, cellDiscGameGetBootDiscInfo, the
++ * cache and save-data names a title derives from GetParamString(TITLE_ID)) uses
++ * it, so the placeholder sends a title's data to the wrong directories.
+  *
+- * SFO format is LITTLE-ENDIAN: header @0 (magic "\0PSF", key_table@0x08,
++ * Where the values come from, highest first:
++ *   1. cellGame_set_title_id() -- an explicit host call (title id only);
++ *   2. $PS3_TITLE_ID -- an explicit override from the environment;
++ *   3. PARAM.SFO: the path a host passed to cellGame_init_from_paramsfo(), or,
++ *      if none did, the one found under the VFS root on first use
++ *      (<root>/PS3_GAME/PARAM.SFO, <root>/../PARAM.SFO, <root>/PARAM.SFO, with
++ *      root = ppu_vfs_root, else $PS3_VFS_ROOT);
++ *   4. the built-in defaults ("BLES00000", ...).
++ * A port runner need not call cellGame_init_from_paramsfo(): the first cellGame
++ * call (or cellGame_get_title_id()) finds the disc's SFO by itself.
++ *
++ * SFO format [src:psdevwiki "PARAM.SFO"; also ps3_psf.h], LITTLE-ENDIAN:
++ * header @0 (magic "\0PSF", version 01 01 00 00, key_table@0x08,
+  * data_table@0x0C, entries@0x10), then entries[0x10 each]: key_off(u16)@0,
+  * fmt(u16)@2, data_len(u32)@4, data_max(u32)@8, data_off(u32)@0xC.
++ * fmt 0x0004 utf8-S, 0x0204 utf8, 0x0404 int32. Every offset is checked
++ * against the file size; a file that fails the header checks is ignored as a
++ * whole, a bad entry is skipped, and nothing is read past the end.
+  * -----------------------------------------------------------------------*/
+-static int sfo_read_string(const char* sfo_path, const char* key,
+-                           char* out, int out_size)
+-{
+-    FILE* fp = fopen(sfo_path, "rb");
+-    if (!fp) return -1;
+-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+-    if (sz < 0x14 || sz > (1 << 20)) { fclose(fp); return -1; }
+-    unsigned char* d = (unsigned char*)malloc((size_t)sz);
+-    if (!d) { fclose(fp); return -1; }
+-    int ok = (fread(d, 1, (size_t)sz, fp) == (size_t)sz);
+-    fclose(fp);
+-    if (!ok) { free(d); return -1; }
+-
+-    int ret = -1;
+-    if (d[0]==0x00 && d[1]==0x50 && d[2]==0x53 && d[3]==0x46) {  /* "\0PSF" */
+-        #define SFO_RD32(o) ((u32)d[o] | ((u32)d[(o)+1]<<8) | ((u32)d[(o)+2]<<16) | ((u32)d[(o)+3]<<24))
+-        #define SFO_RD16(o) ((u16)d[o] | ((u16)d[(o)+1]<<8))
+-        u32 key_tab  = SFO_RD32(0x08);
+-        u32 data_tab = SFO_RD32(0x0C);
+-        u32 n        = SFO_RD32(0x10);
+-        for (u32 i = 0; i < n; i++) {
+-            u32 e = 0x14 + i * 0x10;
+-            if (e + 0x10 > (u32)sz) break;
+-            u32 key_off  = SFO_RD16(e + 0x00);
+-            u32 data_len = SFO_RD32(e + 0x04);
+-            u32 data_off = SFO_RD32(e + 0x0C);
+-            if (key_tab + key_off >= (u32)sz) continue;
+-            if (strcmp((const char*)(d + key_tab + key_off), key) != 0) continue;
+-            u32 src = data_tab + data_off;
+-            if (src >= (u32)sz) break;
+-            int copy = (int)data_len;
+-            if (copy > (int)((u32)sz - src)) copy = (int)((u32)sz - src);
+-            if (copy >= out_size) copy = out_size - 1;
+-            if (copy < 0) copy = 0;
+-            memcpy(out, d + src, (size_t)copy);
+-            out[copy] = '\0';
+-            ret = 0;
+-            break;
+-        }
+-        #undef SFO_RD32
+-        #undef SFO_RD16
++#define SFO_MAX_SIZE     (1u << 20)   /* real ones are ~1 KB */
++#define SFO_MAX_ENTRIES  1024u
++#define SFO_FMT_UTF8S    0x0004u
++#define SFO_FMT_UTF8     0x0204u
++#define SFO_FMT_INT32    0x0404u
++
++static u32 sfo_rd16(const unsigned char* p) { return (u32)p[0] | ((u32)p[1] << 8); }
++static u32 sfo_rd32(const unsigned char* p)
++{
++    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++/* 1 if d[0..n) has a well-formed PSF header and index table. */
++static int sfo_valid(const unsigned char* d, size_t n)
++{
++    if (!d || n < 0x14 || n > SFO_MAX_SIZE) return 0;
++    if (d[0] != 0x00 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F') return 0;
++    if (sfo_rd32(d + 4) != 0x101) return 0;                  /* version 1.1 */
++    const u32 key_tab = sfo_rd32(d + 0x08), data_tab = sfo_rd32(d + 0x0C);
++    const u32 cnt = sfo_rd32(d + 0x10);
++    if (cnt > SFO_MAX_ENTRIES) return 0;
++    const uint64_t index_end = 0x14 + (uint64_t)cnt * 0x10;
++    if (index_end > key_tab || key_tab > data_tab || data_tab > n) return 0;
++    return 1;
++}
++
++/* Find `key` in a validated PSF. On success returns 1 with the entry's format,
++ * its data and its used length (all in bounds); a corrupt entry is skipped. */
++static int sfo_find(const unsigned char* d, size_t n, const char* key,
++                    u32* fmt, const unsigned char** data, u32* len)
++{
++    const u32 key_tab = sfo_rd32(d + 0x08), data_tab = sfo_rd32(d + 0x0C);
++    const u32 cnt = sfo_rd32(d + 0x10);
++    for (u32 i = 0; i < cnt; i++) {
++        const unsigned char* e = d + 0x14 + (size_t)i * 0x10;
++        const u32 ko = sfo_rd16(e), f = sfo_rd16(e + 2);
++        const u32 l = sfo_rd32(e + 4), max = sfo_rd32(e + 8), dof = sfo_rd32(e + 12);
++        if ((uint64_t)key_tab + ko >= data_tab) continue;
++        const unsigned char* k = d + key_tab + ko;
++        const size_t kroom = (size_t)(data_tab - (key_tab + ko));
++        if (!memchr(k, 0, kroom)) continue;                    /* name must end inside the key table */
++        if (strcmp((const char*)k, key) != 0) continue;
++        if (f != SFO_FMT_UTF8S && f != SFO_FMT_UTF8 && f != SFO_FMT_INT32) return 0;
++        if (l > max || (uint64_t)data_tab + dof + l > n) return 0;
++        if (f == SFO_FMT_INT32 && l != 4) return 0;
++        *fmt = f; *data = d + data_tab + dof; *len = l;
++        return 1;
+     }
+-    free(d);
+-    return ret;
++    return 0;
+ }
+ 
+-/* Read title/version fields from the game's PARAM.SFO at boot. Call once
+- * from main.cpp before the guest runs. Falls back to the defaults if the SFO
+- * can't be read (keeps the game working without it). */
+-void cellGame_init_from_paramsfo(const char* sfo_path)
++/* A text value, cut at its first NUL and to out_size-1. 0 on success. */
++static int sfo_get_string(const unsigned char* d, size_t n, const char* key,
++                          char* out, size_t out_size)
+ {
+-    char tmp[256];
+-    if (sfo_read_string(sfo_path, "TITLE_ID", tmp, sizeof(tmp)) == 0 && tmp[0]) {
+-        strncpy(s_title_id, tmp, sizeof(s_title_id) - 1);
++    u32 fmt, len; const unsigned char* v;
++    if (!out_size || !sfo_find(d, n, key, &fmt, &v, &len) || fmt == SFO_FMT_INT32) return -1;
++    size_t l = 0;
++    while (l < len && v[l]) l++;
++    if (l > out_size - 1) l = out_size - 1;
++    memcpy(out, v, l);
++    out[l] = '\0';
++    return 0;
++}
++
++static int sfo_get_int(const unsigned char* d, size_t n, const char* key, u32* out)
++{
++    u32 fmt, len; const unsigned char* v;
++    if (!sfo_find(d, n, key, &fmt, &v, &len) || fmt != SFO_FMT_INT32) return -1;
++    *out = sfo_rd32(v);
++    return 0;
++}
++
++/* Read the whole file; NULL if it is missing, unreadable, too large or not a PSF. */
++static unsigned char* sfo_load(const char* path, size_t* out_n)
++{
++    FILE* fp = path ? fopen(path, "rb") : NULL;
++    if (!fp) return NULL;
++    unsigned char* d = NULL;
++    long sz = -1;
++    if (fseek(fp, 0, SEEK_END) == 0) sz = ftell(fp);
++    if (sz >= 0x14 && (unsigned long)sz <= SFO_MAX_SIZE && fseek(fp, 0, SEEK_SET) == 0) {
++        d = (unsigned char*)malloc((size_t)sz);
++        if (d && fread(d, 1, (size_t)sz, fp) != (size_t)sz) { free(d); d = NULL; }
++    }
++    fclose(fp);
++    if (d && !sfo_valid(d, (size_t)sz)) { free(d); d = NULL; }
++    if (d) *out_n = (size_t)sz;
++    return d;
++}
++
++static u32 s_parental_level = 0;
++static u32 s_resolution     = 0;
++static u32 s_sound_format   = 0;
++
++static int s_params_ready     = 0;   /* an SFO was applied (or looked for) */
++static int s_title_id_pinned  = 0;   /* cellGame_set_title_id() was called */
++
++void cellGame_set_title_id(const char* title_id)
++{
++    if (!title_id) return;
++    strncpy(s_title_id, title_id, sizeof(s_title_id) - 1);
++    s_title_id[sizeof(s_title_id) - 1] = '\0';
++    s_title_id_pinned = 1;
++}
++
++static void apply_title_id_override(void)
++{
++    if (s_title_id_pinned) return;
++    const char* env = getenv("PS3_TITLE_ID");
++    if (env && *env && strcmp(env, s_title_id) != 0) {
++        strncpy(s_title_id, env, sizeof(s_title_id) - 1);
+         s_title_id[sizeof(s_title_id) - 1] = '\0';
+-        printf("[cellGame] title id from PARAM.SFO ('%s'): '%s'\n", sfo_path, s_title_id);
+-    } else {
+-        printf("[cellGame] PARAM.SFO not read ('%s'); keeping title id '%s'\n",
+-               sfo_path, s_title_id);
++        printf("[cellGame] title id from $PS3_TITLE_ID: '%s'\n", s_title_id);
+     }
++}
++
++#define SFO_COPY(key, dst) do { \
++        if (sfo_get_string(d, n, key, tmp, sizeof tmp) == 0 && tmp[0]) { \
++            strncpy(dst, tmp, sizeof(dst) - 1); dst[sizeof(dst) - 1] = '\0'; } } while (0)
++
++/* Apply the fields of the SFO at sfo_path. Returns 1 if it was a usable PSF.
++ * Fields the file lacks keep their current values. */
++static int apply_paramsfo(const char* sfo_path)
++{
++    size_t n = 0;
++    unsigned char* d = sfo_load(sfo_path, &n);
++    if (!d) return 0;
++    char tmp[256];
++    if (!s_title_id_pinned) SFO_COPY("TITLE_ID", s_title_id);
+     /* CATEGORY decides the type cellGameBootCheck reports: "DG" is a disc game, "HG" an HDD game (a PSN
+      * download, booted from /dev_hdd0/game/<id>). Titles check it and give up on a type they do not expect.
+      * RPCS3 reports HDD for every category that is not a disc one; only these two are mapped here, any
+      * other keeps the default. */
+-    if (sfo_read_string(sfo_path, "CATEGORY", tmp, sizeof(tmp)) == 0 && tmp[0]) {
++    if (sfo_get_string(d, n, "CATEGORY", tmp, sizeof tmp) == 0 && tmp[0]) {
+         if (strcmp(tmp, "HG") == 0)      s_game_type = CELL_GAME_GAMETYPE_HDD;
+         else if (strcmp(tmp, "DG") == 0) s_game_type = CELL_GAME_GAMETYPE_DISC;
+         printf("[cellGame] CATEGORY '%s' -> game type %u\n", tmp, (unsigned)s_game_type);
+     }
+-    if (sfo_read_string(sfo_path, "TITLE", tmp, sizeof(tmp)) == 0 && tmp[0]) {
+-        strncpy(s_title, tmp, sizeof(s_title) - 1); s_title[sizeof(s_title) - 1] = '\0';
+-    }
+-    if (sfo_read_string(sfo_path, "VERSION", tmp, sizeof(tmp)) == 0 && tmp[0]) {
+-        strncpy(s_version, tmp, sizeof(s_version) - 1); s_version[sizeof(s_version) - 1] = '\0';
+-    }
+-    if (sfo_read_string(sfo_path, "PS3_SYSTEM_VER", tmp, sizeof(tmp)) == 0 && tmp[0]) {
+-        strncpy(s_system_ver, tmp, sizeof(s_system_ver) - 1);
+-        s_system_ver[sizeof(s_system_ver) - 1] = '\0';
++    SFO_COPY("TITLE", s_title);
++    SFO_COPY("VERSION", s_version);
++    SFO_COPY("PS3_SYSTEM_VER", s_system_ver);
++    SFO_COPY("APP_VER", s_app_ver);
++    sfo_get_int(d, n, "PARENTAL_LEVEL", &s_parental_level);
++    sfo_get_int(d, n, "RESOLUTION", &s_resolution);
++    sfo_get_int(d, n, "SOUND_FORMAT", &s_sound_format);
++    free(d);
++    return 1;
++}
++#undef SFO_COPY
++
++/* Read title/version fields from the game's PARAM.SFO. A host may call this
++ * with an explicit path before the guest runs; otherwise params_ensure() looks
++ * for the SFO itself. Falls back to the defaults if the SFO can't be read. */
++void cellGame_init_from_paramsfo(const char* sfo_path)
++{
++    s_params_ready = 1;
++    if (apply_paramsfo(sfo_path))
++        printf("[cellGame] title id from PARAM.SFO ('%s'): '%s'\n", sfo_path, s_title_id);
++    else
++        printf("[cellGame] PARAM.SFO not read ('%s'); keeping title id '%s'\n",
++               sfo_path ? sfo_path : "(null)", s_title_id);
++    apply_title_id_override();
++}
++
++/* First use: find the disc's PARAM.SFO under the VFS root unless a host
++ * already named one. Retried while no root is known yet. */
++static void params_ensure(void)
++{
++    if (s_params_ready) return;
++    const char* root = (ppu_vfs_root && *ppu_vfs_root) ? ppu_vfs_root : getenv("PS3_VFS_ROOT");
++    if (!root || !*root) {   /* no root yet: the env override still applies; look again next time */
++        apply_title_id_override();
++        return;
+     }
+-    if (sfo_read_string(sfo_path, "APP_VER", tmp, sizeof(tmp)) == 0 && tmp[0]) {
+-        strncpy(s_app_ver, tmp, sizeof(s_app_ver) - 1); s_app_ver[sizeof(s_app_ver) - 1] = '\0';
++    s_params_ready = 1;
++    static const char* const kLayouts[] = {
++        "%s/PS3_GAME/PARAM.SFO",   /* vfs root = disc root    */
++        "%s/../PARAM.SFO",         /* vfs root = .../USRDIR   */
++        "%s/PARAM.SFO",            /* vfs root = the game dir */
++    };
++    char sfo[CELL_GAME_PATH_MAX + 32];
++    int applied = 0;
++    for (size_t i = 0; i < sizeof kLayouts / sizeof kLayouts[0] && !applied; i++) {
++        snprintf(sfo, sizeof sfo, kLayouts[i], root);
++        applied = apply_paramsfo(sfo);
+     }
++    if (applied)
++        printf("[cellGame] title id from PARAM.SFO ('%s'): '%s'\n", sfo, s_title_id);
++    else
++        printf("[cellGame] no usable PARAM.SFO under '%s'; keeping title id '%s'\n", root, s_title_id);
++    apply_title_id_override();
+ }
+ 
+ /* Central title-id accessor so other modules (cellSysutil etc.) don't hardcode it. */
+-const char* cellGame_get_title_id(void) { return s_title_id; }
++const char* cellGame_get_title_id(void) { params_ensure(); return s_title_id; }
+ /* The title id when the booted title is an HDD game (CATEGORY "HG"), else NULL:
+  * its /dev_hdd0/game/<id>/ IS the booted game directory (sys_fs.c). */
+ const char* cellGame_get_hdd_title_id(void)
+ {
++    params_ensure();
+     return s_game_type == CELL_GAME_GAMETYPE_HDD && s_title_id[0] ? s_title_id : NULL;
+ }
+ 
+@@ -375,6 +495,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+                        char* dirName)
+ {
+     printf("[cellGame] BootCheck()\n");
++    params_ensure();
+ 
+     /* Build paths based on title ID */
+     snprintf(s_content_info_path, sizeof(s_content_info_path),
+@@ -476,6 +597,7 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+      * printf'd the raw EA as a host char* and crashed (LBP: read fault at
+      * 0x94AEA0 = the guest EA of its dir string). */
+     uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;   /* guest addr */
++    params_ensure();
+     const char* check_dir = dir_ea ? (const char*)(vm_base + dir_ea) : s_title_id;
+     printf("[cellGame] DataCheck(type=%u, dir='%s')\n", type, check_dir);
+ 
+@@ -541,6 +663,7 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
+                                   uint32_t func_opd, uint32_t is_new_data)
+ {
++    params_ensure();
+     const char* dir = dir_ea ? (const char*)(vm_base + dir_ea) : "";
+     printf("[cellGame] %s(version=%u dir='%s' funcStat=0x%08X)\n",
+            tag, version, dir, func_opd);
+@@ -660,6 +783,7 @@ s32 cellGameSetParamString(s32 id, const char* buf)
+     if (!buf_ea)
+         return CELL_GAME_ERROR_PARAM;
+     const char* src = (const char*)(vm_base + buf_ea);
++    params_ensure();
+ 
+     char*  dst;
+     size_t cap;
+@@ -685,6 +809,7 @@ s32 cellGameSetParamString(s32 id, const char* buf)
+ s32 cellGameGetParamInt(s32 id, s32* value)
+ {
+     printf("[cellGame] GetParamInt(id=%d)\n", id);
++    params_ensure();
+ 
+     /* `value` is a GUEST address; write big-endian via vm_write32. */
+     uint32_t value_ea = (uint32_t)(uintptr_t)value;
+@@ -693,11 +818,9 @@ s32 cellGameGetParamInt(s32 id, s32* value)
+ 
+     uint32_t v = 0;
+     switch (id) {
+-    case CELL_GAME_PARAMID_PARENTAL_LEVEL:
+-    case CELL_GAME_PARAMID_RESOLUTION:
+-    case CELL_GAME_PARAMID_SOUND_FORMAT:
+-        v = 0;
+-        break;
++    case CELL_GAME_PARAMID_PARENTAL_LEVEL: v = s_parental_level; break;
++    case CELL_GAME_PARAMID_RESOLUTION:     v = s_resolution;     break;
++    case CELL_GAME_PARAMID_SOUND_FORMAT:   v = s_sound_format;   break;
+     default:
+         printf("[cellGame] WARNING: unknown param int id %d\n", id);
+         v = 0;
+@@ -711,6 +834,7 @@ s32 cellGameGetParamInt(s32 id, s32* value)
+ s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
+ {
+     printf("[cellGame] GetParamString(id=%d, bufsize=%u)\n", id, bufsize);
++    params_ensure();
+ 
+     /* `buf` is a GUEST address (raw r4); translate through vm_base. Strings are
+      * byte data, so no byte-swap -- just write into the guest buffer. A raw
+@@ -762,6 +886,7 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
+      *
+      * s_check_dir is the dirName from the check session that immediately
+      * precedes this call, which is exactly what firmware creates. */
++    params_ensure();
+     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
+ 
+     char path[CELL_GAME_PATH_MAX];
+@@ -831,6 +956,7 @@ s32 cellGameGetLocalWebContentPath(char* path)
+     if (!path)
+         return CELL_GAME_ERROR_PARAM;
+ 
++    params_ensure();
+     snprintf(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
+              "/dev_hdd0/game/%s/USRDIR/web", s_title_id);
+ 
+diff --git a/libs/system/cellGame.h b/libs/system/cellGame.h
+index 7d0f7f2a..6a31967e 100644
+--- a/libs/system/cellGame.h
++++ b/libs/system/cellGame.h
+@@ -130,7 +130,9 @@ typedef struct CellGameSetInitParams {
+ void cellGame_set_title_id(const char* title_id);
+ 
+ /* Read title/version fields from the game's PARAM.SFO at boot (robust title id
+- * for all path building). Falls back to defaults if the SFO can't be read. */
++ * for all path building). Falls back to defaults if the SFO can't be read.
++ * Optional: without it, the first cellGame call reads <vfs root>/PS3_GAME/PARAM.SFO.
++ * Title id precedence: cellGame_set_title_id() > $PS3_TITLE_ID > PARAM.SFO > "BLES00000". */
+ void cellGame_init_from_paramsfo(const char* sfo_path);
+ 
+ /* Central title-id accessor (so other modules don't hardcode placeholders). */
+diff --git a/libs/system/tests/test_game_param_sfo.c b/libs/system/tests/test_game_param_sfo.c
+new file mode 100644
+index 00000000..13cbfbb3
+--- /dev/null
++++ b/libs/system/tests/test_game_param_sfo.c
+@@ -0,0 +1,229 @@
++/* cellGame serves the title id and the other GetParam values from the disc's PARAM.SFO, found by itself under the
++ * VFS root (<root>/PS3_GAME/PARAM.SFO) when the port runner never calls cellGame_init_from_paramsfo. Precedence:
++ * cellGame_set_title_id() > $PS3_TITLE_ID > PARAM.SFO > the "BLES00000" placeholder. A malformed or truncated SFO is
++ * ignored without reading past its end. The SFO is synthetic (made-up title id ABCD12345), built here.
++ *
++ * Driven by tools/test_game_param_sfo.py, one process per mode (the SFO is read once per process):
++ *   test <mode> <tmpdir>   mode = sfo | env-root | env-override | pinned | malformed | truncate */
++#include "../cellGame.c"
++#include <assert.h>
++#include <unistd.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++ps3_guest_caller_fn g_ps3_guest_caller;
++const char* ppu_vfs_root;
++
++static void put16(unsigned char* p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
++static void put32(unsigned char* p, unsigned v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
++
++typedef struct { const char* key; unsigned fmt; const char* s; unsigned ival; unsigned max; } entry;
++
++/* The real layout: alphabetical keys, key table padded to 4, each value padded with zeros to its max length. */
++static const entry kGood[] = {
++    { "APP_VER",        0x0204, "01.02",            0,     8 },
++    { "ATTRIBUTE",      0x0404, NULL,               0x20,  4 },
++    { "CATEGORY",       0x0204, "DG",               0,     4 },
++    { "PARENTAL_LEVEL", 0x0404, NULL,               5,     4 },
++    { "PS3_SYSTEM_VER", 0x0204, "02.4000",          0,     8 },
++    { "RESOLUTION",     0x0404, NULL,               0x3F,  4 },
++    { "SOUND_FORMAT",   0x0404, NULL,               0x117, 4 },
++    { "TITLE",          0x0204, "Synthetic Racer",  0,   128 },
++    { "TITLE_ID",       0x0204, "ABCD12345",        0,    16 },
++    { "VERSION",        0x0204, "01.03",            0,     8 },
++};
++#define NGOOD (sizeof kGood / sizeof kGood[0])
++
++static size_t build_sfo(unsigned char* out, size_t cap, const entry* it, unsigned n)
++{
++    unsigned kbytes = 0, dbytes = 0;
++    for (unsigned i = 0; i < n; i++) { kbytes += (unsigned)strlen(it[i].key) + 1; dbytes += it[i].max; }
++    const unsigned ktab = 0x14 + 16 * n, dtab = ktab + ((kbytes + 3) & ~3u);
++    assert(dtab + dbytes <= cap);
++    memset(out, 0, dtab + dbytes);
++    memcpy(out, "\0PSF", 4); out[4] = 1; out[5] = 1;
++    put32(out + 8, ktab); put32(out + 12, dtab); put32(out + 16, n);
++    unsigned ko = 0, dof = 0;
++    for (unsigned i = 0; i < n; i++) {
++        unsigned char* e = out + 0x14 + 16 * i;
++        unsigned len = 4;
++        if (it[i].fmt == 0x0404) put32(out + dtab + dof, it[i].ival);
++        else { len = (unsigned)strlen(it[i].s) + 1; memcpy(out + dtab + dof, it[i].s, len); }
++        put16(e, ko); put16(e + 2, it[i].fmt); put32(e + 4, len); put32(e + 8, it[i].max); put32(e + 12, dof);
++        memcpy(out + ktab + ko, it[i].key, strlen(it[i].key) + 1);
++        ko += (unsigned)strlen(it[i].key) + 1; dof += it[i].max;
++    }
++    return dtab + dbytes;
++}
++
++static void write_file(const char* path, const unsigned char* d, size_t n)
++{
++    FILE* f = fopen(path, "wb"); assert(f);
++    assert(fwrite(d, 1, n, f) == n); fclose(f);
++}
++
++/* <tmp>/disc/PS3_GAME/PARAM.SFO; returns the disc root. */
++static const char* disc_sfo(const char* tmp, char* sfo, size_t sfo_sz)
++{
++    static char root[512];
++    char dir[600];
++    snprintf(root, sizeof root, "%s/disc", tmp); mkdir(root, 0755);
++    snprintf(dir, sizeof dir, "%s/PS3_GAME", root); mkdir(dir, 0755);
++    snprintf(sfo, sfo_sz, "%s/PARAM.SFO", dir);
++    return root;
++}
++
++static const char* param_string(s32 id)
++{
++    memset(vm_base + 0x400, 0x7A, 0x100);
++    assert(cellGameGetParamString(id, (char*)0x400, 0x80) == CELL_OK);
++    return (const char*)(vm_base + 0x400);
++}
++static u32 param_int(s32 id)
++{
++    assert(cellGameGetParamInt(id, (s32*)0x500) == CELL_OK);
++    return vm_read32(0x500);
++}
++static const char* boot_dir(void)
++{
++    memset(vm_base + 0x300, 0, 0x40);
++    assert(cellGameBootCheck((u32*)0x100, (u32*)0x104, (CellGameContentSize*)0x200, (char*)0x300) == CELL_OK);
++    return (const char*)(vm_base + 0x300);
++}
++
++static void expect_sfo_params(void)
++{
++    assert(strcmp(param_string(CELL_GAME_PARAMID_TITLE), "Synthetic Racer") == 0);
++    assert(strcmp(cellGame_get_title(), "Synthetic Racer") == 0);
++    assert(strcmp(param_string(CELL_GAME_PARAMID_VERSION), "01.03") == 0);
++    assert(strcmp(param_string(CELL_GAME_PARAMID_APP_VER), "01.02") == 0);
++    assert(strcmp(param_string(CELL_GAME_PARAMID_PS3_SYSTEM_VER), "02.4000") == 0);
++    assert(param_int(CELL_GAME_PARAMID_PARENTAL_LEVEL) == 5);
++    assert(param_int(CELL_GAME_PARAMID_RESOLUTION) == 0x3F);
++    assert(param_int(CELL_GAME_PARAMID_SOUND_FORMAT) == 0x117);
++}
++
++static void expect_defaults(void)
++{
++    assert(strcmp(cellGame_get_title_id(), "BLES00000") == 0);
++    assert(strcmp(param_string(CELL_GAME_PARAMID_TITLE_ID), "BLES00000") == 0);
++    assert(strcmp(boot_dir(), "BLES00000") == 0);
++    assert(strcmp(param_string(CELL_GAME_PARAMID_VERSION), "01.00") == 0);
++    assert(param_int(CELL_GAME_PARAMID_PARENTAL_LEVEL) == 0);
++}
++
++/* Malformed variants of the good file, each read through cellGame_init_from_paramsfo; none may change a value. */
++static void malformed(const char* tmp)
++{
++    unsigned char good[2048], bad[2048];
++    const size_t n = build_sfo(good, sizeof good, kGood, (unsigned)NGOOD);
++    const unsigned ktab = 0x14 + 16 * (unsigned)NGOOD, dtab = good[12] | good[13] << 8;
++    char path[600];
++    snprintf(path, sizeof path, "%s/BAD.SFO", tmp);
++
++    #define TRY(size, mutate) do { memcpy(bad, good, n); mutate; write_file(path, bad, size); \
++                                   cellGame_init_from_paramsfo(path); expect_defaults(); } while (0)
++    TRY(0, (void)0);                                         /* empty */
++    TRY(0x13, (void)0);                                      /* shorter than the header */
++    TRY(n, bad[1] = 'X');                                    /* bad magic */
++    TRY(n, bad[4] = 2);                                      /* unknown version */
++    TRY(n, put32(bad + 16, 0x7FFFFFFF));                     /* entry count far past the file */
++    TRY(n, put32(bad + 16, NGOOD + 1));                      /* index overlaps the key table */
++    TRY(n, put32(bad + 8, (unsigned)n + 100));               /* key table past EOF */
++    TRY(n, put32(bad + 12, (unsigned)n + 100));              /* data table past EOF */
++    TRY(n, put32(bad + 12, ktab - 4));                       /* data table before the key table */
++    TRY(ktab + 8, (void)0);                                  /* truncated inside the key table */
++    TRY(dtab, (void)0);                                      /* truncated at the data table: no values */
++    /* Corrupt entries: TITLE_ID is entry 8, VERSION entry 9, PARENTAL_LEVEL entry 3. Each bad entry is ignored. */
++    unsigned char* tid = bad + 0x14 + 16 * 8; unsigned char* ver = bad + 0x14 + 16 * 9;
++    unsigned char* par = bad + 0x14 + 16 * 3;
++    TRY(n, (put32(tid + 12, 0xFFFFFFF0u), put32(ver + 12, 0xFFFFFFF0u), put32(par + 12, 0xFFFFFFF0u)));
++    TRY(n, (put32(tid + 4, 0x40000000u), put32(tid + 8, 0x40000000u), put32(ver + 4, 4096), put32(ver + 8, 4096),
++            put16(par + 2, 0x0404), put32(par + 4, 2)));     /* lengths past EOF; int32 of 2 bytes */
++    TRY(n, (put32(tid + 4, 17), put32(ver + 4, 9), put16(par + 2, 0x0999)));   /* len > max; unknown format */
++    TRY(n, (put16(tid, 0xFFFF), put16(ver, 0xFFFF), put16(par, 0xFFFF)));   /* key offsets past EOF */
++    TRY(n, memset(bad + ktab, 'A', dtab - ktab));             /* no NUL anywhere in the key table */
++    TRY(n, (put16(tid + 2, 0x0404), put32(ver + 4, 4), put16(ver + 2, 0x0404), put16(par + 2, 0x0204)));
++    #undef TRY
++
++    /* A string value with no NUL inside its length is cut at the length, not read on. */
++    memcpy(bad, good, n);
++    put16(tid + 2, 0x0004); put32(tid + 4, 4);
++    write_file(path, bad, n);
++    cellGame_init_from_paramsfo(path);
++    assert(strcmp(cellGame_get_title_id(), "ABCD") == 0);
++    unlink(path);
++}
++
++/* Every prefix of a good file: never a crash, and the id is the placeholder or the whole real id. */
++static void truncate_all(const char* tmp)
++{
++    unsigned char good[2048];
++    const size_t n = build_sfo(good, sizeof good, kGood, (unsigned)NGOOD);
++    char path[600];
++    snprintf(path, sizeof path, "%s/CUT.SFO", tmp);
++    for (size_t len = 0; len < n; len++) {
++        write_file(path, good, len);
++        cellGame_init_from_paramsfo(path);
++        const char* id = cellGame_get_title_id();
++        assert(strcmp(id, "BLES00000") == 0 || strcmp(id, "ABCD12345") == 0);
++    }
++    write_file(path, good, n);
++    cellGame_init_from_paramsfo(path);
++    assert(strcmp(cellGame_get_title_id(), "ABCD12345") == 0);
++    unlink(path);
++}
++
++int main(int argc, char** argv)
++{
++    assert(argc == 3);
++    const char* mode = argv[1];
++    const char* tmp = argv[2];
++    vm_base = calloc(1, 65536); assert(vm_base);
++    char sfo[600];
++    unsigned char buf[2048];
++    const size_t n = build_sfo(buf, sizeof buf, kGood, (unsigned)NGOOD);
++
++    if (!strcmp(mode, "sfo") || !strcmp(mode, "env-override") || !strcmp(mode, "pinned")) {
++        ppu_vfs_root = disc_sfo(tmp, sfo, sizeof sfo);        /* found from the loader's VFS root */
++        write_file(sfo, buf, n);
++        if (!strcmp(mode, "pinned")) cellGame_set_title_id("PINN00001");
++        const char* want = !strcmp(mode, "sfo") ? "ABCD12345"
++                         : !strcmp(mode, "pinned") ? "PINN00001" : getenv("PS3_TITLE_ID");
++        assert(want);
++        assert(strcmp(param_string(CELL_GAME_PARAMID_TITLE_ID), want) == 0);
++        assert(strcmp(cellGame_get_title_id(), want) == 0);
++        assert(strcmp(boot_dir(), want) == 0);
++        assert(vm_read32(0x100) == CELL_GAME_GAMETYPE_DISC);
++        expect_sfo_params();
++        /* An explicit SFO path read later does not undo the override either. */
++        cellGame_init_from_paramsfo(sfo);
++        assert(strcmp(cellGame_get_title_id(), want) == 0);
++    } else if (!strcmp(mode, "env-root")) {                   /* no loader root: $PS3_VFS_ROOT is the disc */
++        disc_sfo(tmp, sfo, sizeof sfo);
++        write_file(sfo, buf, n);
++        assert(getenv("PS3_VFS_ROOT"));
++        assert(strcmp(cellGame_get_title_id(), "ABCD12345") == 0);
++        expect_sfo_params();
++    } else if (!strcmp(mode, "malformed")) {
++        ppu_vfs_root = disc_sfo(tmp, sfo, sizeof sfo);        /* the auto-found one is cut too */
++        write_file(sfo, buf, 0x30);
++        expect_defaults();
++        malformed(tmp);
++    } else if (!strcmp(mode, "truncate")) {
++        truncate_all(tmp);
++    } else {
++        assert(!"unknown mode");
++    }
++    free(vm_base);
++    printf("cellGame PARAM.SFO mode '%s' ok\n", mode);
++    return 0;
++}
+diff --git a/tools/test_game_param_sfo.py b/tools/test_game_param_sfo.py
+new file mode 100644
+index 00000000..15346a84
+--- /dev/null
++++ b/tools/test_game_param_sfo.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Build and run libs/system/tests/test_game_param_sfo.c: cellGame reads the title id and GetParam values from
++<vfs root>/PS3_GAME/PARAM.SFO (synthetic file), $PS3_TITLE_ID and cellGame_set_title_id() win over it, and a
++malformed or truncated SFO falls back to the defaults. Built with ASan/UBSan when the compiler has them."""
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++if os.name == 'nt':
++    print('SKIP: POSIX fixture')
++    raise SystemExit(0)
++
++MODES = [
++    ('sfo', {}),
++    ('env-root', {'PS3_VFS_ROOT': '{tmp}/disc'}),
++    ('env-override', {'PS3_TITLE_ID': 'WXYZ99999'}),
++    ('pinned', {'PS3_TITLE_ID': 'WXYZ99999'}),
++    ('malformed', {}),
++    ('truncate', {}),
++]
++
++with tempfile.TemporaryDirectory(prefix='game-param-sfo-') as tmp:
++    binary = Path(tmp) / 'test'
++    linker = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections']
++    base = [os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-g', '-UNDEBUG', '-ffunction-sections',
++            '-fdata-sections', '-I' + str(root / 'include'), '-I' + str(root / 'runtime/ppu'),
++            '-I' + str(root / 'runtime'), str(root / 'libs/system/tests/test_game_param_sfo.c'),
++            *linker, '-o', str(binary)]
++    sanitize = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
++    if subprocess.run(base + sanitize, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                      timeout=120).returncode != 0:
++        subprocess.run(base, check=True, timeout=120)   # no sanitizer runtime: plain build
++    env0 = {k: v for k, v in os.environ.items() if k not in ('PS3_TITLE_ID', 'PS3_VFS_ROOT', 'PS3_HDD0_ROOT')}
++    env0.setdefault('ASAN_OPTIONS', 'detect_leaks=0')
++    for mode, extra in MODES:
++        work = Path(tmp) / mode
++        work.mkdir()
++        env = dict(env0, **{k: v.format(tmp=work) for k, v in extra.items()})
++        r = subprocess.run([str(binary), mode, str(work)], env=env, capture_output=True, text=True, timeout=60)
++        if r.returncode != 0:
++            sys.stdout.write(r.stdout[-4000:])
++            sys.stderr.write(r.stderr[-4000:])
++            raise SystemExit(f'FAIL: mode {mode} exited {r.returncode}')
++        print(r.stdout.strip().splitlines()[-1])
++print('test_game_param_sfo: PASS')
+-- 
+2.56.1
+

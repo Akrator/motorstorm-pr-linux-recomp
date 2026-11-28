@@ -1,0 +1,270 @@
+From e8023057c25dab538f3f9cecb92291e85d294e1e Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:54:46 +0100
+Subject: [PATCH] SPU overlays: relocatable modules embedded in a streamed
+ bundle
+
+spu_overlay_register_embedded_reloc(code, span, canon, image_id): a
+position-independent module identified by its code bytes, found at any
+16-byte-aligned offset of a GET, verified over its whole span and mapped as
+relocatable resident code. For titles that copy several modules into one
+heap buffer and stream it as one transfer (neither the source EA nor the head
+of the transfer identifies them). Test: tools/test_spu_overlay_embedded.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/spu/spu_channels.c                    |  66 ++++++++++++
+ runtime/spu/spu_overlay_residency.h           |   6 ++
+ runtime/spu/tests/test_spu_overlay_embedded.c | 102 ++++++++++++++++++
+ tools/test_spu_overlay_embedded.py            |  29 +++++
+ 4 files changed, 203 insertions(+)
+ create mode 100644 runtime/spu/tests/test_spu_overlay_embedded.c
+ create mode 100644 tools/test_spu_overlay_embedded.py
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 623f285b..7553c7bc 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2212,6 +2212,71 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
+                 ea, size, os, on, ns, nn); }
+ }
+ 
++/* Position-independent code modules that a title packs several to a buffer in
++ * heap memory and streams into LS as one GET (MotorStorm Pacific Rift's
++ * MultiStream engine bundles its DSP effect modules this way): neither the source
++ * EA (heap) nor the head of the transfer (another module) identifies them. Each is
++ * registered by its code bytes, lifted once at `canon` with spu_lifter.py
++ * --reloc, and found anywhere inside a code-sized GET at a 16-byte-aligned offset;
++ * a hit is verified over the whole span before it is mapped. */
++typedef struct { uint8_t* bytes; uint32_t span; uint32_t canon; int image_id; } spu_ovl_embedded;
++#define SPU_OVL_EMBEDDED_MAX 32
++static spu_ovl_embedded s_ovl_emb[SPU_OVL_EMBEDDED_MAX];
++static int s_ovl_emb_count = 0;   /* published with release, read with acquire */
++
++int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span, uint32_t canon, int image_id)
++{
++    if (!code || span < 16 || image_id <= 0 || !canon || canon >= SPU_LS_SIZE ||
++        span > SPU_LS_SIZE - canon || s_ovl_emb_count >= SPU_OVL_EMBEDDED_MAX)
++        return 0;
++    uint8_t* copy = (uint8_t*)malloc(span);
++    if (!copy) return 0;
++    memcpy(copy, code, span);
++    spu_ovl_embedded* e = &s_ovl_emb[s_ovl_emb_count];
++    e->bytes = copy; e->span = span; e->canon = canon; e->image_id = image_id;
++    __atomic_store_n(&s_ovl_emb_count, s_ovl_emb_count + 1, __ATOMIC_RELEASE);
++    return 1;
++}
++
++/* Map every registered embedded module found in the just-copied bytes. */
++static void spu_overlay_scan_embedded(spu_context* ctx, uint32_t ea, const uint8_t* ls,
++                                      uint32_t lsa, uint32_t size)
++{
++    const int n = __atomic_load_n(&s_ovl_emb_count, __ATOMIC_ACQUIRE);
++    if (!n || size < 16) return;
++    for (uint32_t off = 0; off + 16 <= size; off += 16) {
++        for (int i = 0; i < n; i++) {
++            const spu_ovl_embedded* e = &s_ovl_emb[i];
++            if (e->span > size - off || memcmp(ls + off, e->bytes, 16) != 0 ||
++                memcmp(ls + off, e->bytes, e->span) != 0)
++                continue;
++            const uint32_t at = lsa + off;
++            int slot = -1;
++            for (unsigned k = 0; k < 4; ++k)   /* same module moved, or a free slot */
++                if (ctx->resident_code[k].image_id == e->image_id) { slot = (int)k; break; }
++            for (unsigned k = 0; slot < 0 && k < 4; ++k)
++                if (!ctx->resident_code[k].image_id) slot = (int)k;
++            if (slot < 0) {
++                static int _n = 0;
++                if (PS3_LOG_FIRST(_n, 8))
++                    fprintf(stderr, "[spu-ovl] no free resident code span for embedded image %d at LS 0x%05X\n",
++                            e->image_id, at);
++                return;
++            }
++            ctx->resident_code[slot].lsa = at;
++            ctx->resident_code[slot].size = e->span;
++            ctx->resident_code[slot].source_ea = ea + off;
++            ctx->resident_code[slot].image_id = e->image_id;
++            ctx->resident_code[slot].verify_state = 0;
++            ctx->resident_code[slot].source_index = -1;
++            ctx->resident_code[slot].canon = e->canon;
++            spu_dcache_residency_changed(ctx);
++            off += (e->span - 16) & ~15u;   /* continue after this module */
++            break;
++        }
++    }
++}
++
+ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+ {
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+@@ -2230,6 +2295,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+             }
+         }
+     }
++    spu_overlay_scan_embedded(ctx, ea, ls, lsa, size);
+     int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+     /* Invalidate destination code/residency above even for an unrelated EA.
+      * Acquire count before the signature flag: if this snapshot contains a
+diff --git a/runtime/spu/spu_overlay_residency.h b/runtime/spu/spu_overlay_residency.h
+index 08af5b11..d0c6f033 100644
+--- a/runtime/spu/spu_overlay_residency.h
++++ b/runtime/spu/spu_overlay_residency.h
+@@ -29,6 +29,12 @@ int spu_overlay_register_verified_region(uint32_t content_ea, uint32_t load_lsa,
+     uint32_t span, int image_id, const spu_overlay_code_segment* code,
+     unsigned count);
+ 
++/* Position-independent module identified by its code bytes, found anywhere in a
++ * code-sized GET (16-byte aligned) and run from its lift at `canon` (spu_lifter.py
++ * --reloc). For titles that pack several modules into one heap buffer. */
++int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span, uint32_t canon,
++                                        int image_id);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/spu/tests/test_spu_overlay_embedded.c b/runtime/spu/tests/test_spu_overlay_embedded.c
+new file mode 100644
+index 00000000..ed08b33d
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_overlay_embedded.c
+@@ -0,0 +1,102 @@
++/* spu_overlay_register_embedded_reloc(): position-independent modules packed
++ * into one streamed buffer are found by their code bytes at a 16-byte-aligned
++ * offset of the GET, verified over their whole span, and mapped as relocatable
++ * resident code (lsa = where the copy landed, canon = where it was lifted). */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "spu_workload.h"
++#include "../spu_channels.c"
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++
++static uint8_t g_guest_mem[1u << 16];
++uint8_t* vm_base = g_guest_mem;
++uint32_t ppu_vm_size = 0;
++void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
++unsigned long long ps3_ms_now(void)                    { return 0; }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
++int      g_resv_store_active = 0;
++uint32_t g_barrier_sync_watch = 0;
++void (*g_spurs_kernel_hook)(uint32_t) = 0;
++uint32_t g_ydkj_spurs_ctx_ea = 0;
++uint32_t g_ydkj_real_spurs_ea = 0;
++uint32_t g_ydkj_real_taskset_ea = 0;
++uint32_t g_ydkj_real_taskid = 0;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
++void ydkj_wake_all_event_flags(void)                   { }
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void spu_thread_publish_ctx(uint32_t tid, void* ctx)   { (void)tid; (void)ctx; }
++uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskId,
++                                uint32_t spuNum, uint32_t dmaTagId)
++{ (void)ls; (void)taskset_ea; (void)taskId; (void)spuNum; (void)dmaTagId; return 0; }
++
++/* Non-repeating bytes (xorshift32): an arithmetic fill repeats itself at some
++ * shift, so "junk" would contain a real copy of a module and the scan would
++ * rightly find it. */
++static void fill(uint8_t* p, uint32_t n, uint32_t seed)
++{
++    uint32_t x = 0x9E3779B9u ^ (seed * 0x85EBCA6Bu);
++    for (uint32_t i = 0; i < n; i++) {
++        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++        p[i] = (uint8_t)(x >> 24);
++    }
++}
++
++int main(void)
++{
++    static uint8_t mod_a[0x420], mod_b[0x510], near_b[0x510];
++    fill(mod_a, sizeof mod_a, 1);
++    fill(mod_b, sizeof mod_b, 2);
++    memcpy(near_b, mod_b, sizeof near_b);   /* same head as B, differs later */
++    near_b[0x300] ^= 0xFF;
++    /* the shared prologue case: A and B start alike (both PIC DSP modules) */
++    memcpy(mod_a, mod_b, 16);
++
++    assert(spu_overlay_register_embedded_reloc(mod_a, sizeof mod_a, 0x20080, 901));
++    assert(spu_overlay_register_embedded_reloc(mod_b, sizeof mod_b, 0x20080, 902));
++    assert(!spu_overlay_register_embedded_reloc(mod_b, sizeof mod_b, 0, 903));      /* canon 0 */
++    assert(!spu_overlay_register_embedded_reloc(NULL, 0x100, 0x20080, 904));
++
++    spu_context* ctx = (spu_context*)calloc(1, sizeof *ctx);
++    assert(ctx);
++    ctx->ls = ctx->ls_store;
++
++    /* bundle at LS 0x35F00: junk, then A at +0x800, then B at +0x2880 */
++    const uint32_t dst = 0x35F00, size = 0x3000;
++    uint8_t* ls = ctx->ls + dst;
++    fill(ls, size, 9);
++    memcpy(ls + 0x800, mod_a, sizeof mod_a);
++    memcpy(ls + 0x2880, mod_b, sizeof mod_b);
++    spu_overlay_note_get(ctx, 0x13164180u, ls, size);
++
++    int seen_a = 0, seen_b = 0;
++    for (unsigned k = 0; k < 4; k++) {
++        if (ctx->resident_code[k].image_id == 901) {
++            seen_a = 1;
++            assert(ctx->resident_code[k].lsa == dst + 0x800);
++            assert(ctx->resident_code[k].size == sizeof mod_a);
++            assert(ctx->resident_code[k].canon == 0x20080);
++            assert(ctx->resident_code[k].source_ea == 0x13164180u + 0x800);
++        }
++        if (ctx->resident_code[k].image_id == 902) {
++            seen_b = 1;
++            assert(ctx->resident_code[k].lsa == dst + 0x2880);
++            assert(ctx->resident_code[k].size == sizeof mod_b);
++        }
++    }
++    assert(seen_a && seen_b);
++
++    /* a bundle carrying only a near-duplicate of B maps nothing for it */
++    spu_context* ctx2 = (spu_context*)calloc(1, sizeof *ctx2);
++    ctx2->ls = ctx2->ls_store;
++    uint8_t* ls2 = ctx2->ls + dst;
++    fill(ls2, size, 10);
++    memcpy(ls2 + 0x2880, near_b, sizeof near_b);
++    spu_overlay_note_get(ctx2, 0x14000000u, ls2, size);
++    for (unsigned k = 0; k < 4; k++) assert(ctx2->resident_code[k].image_id != 902);
++
++    printf("test_spu_overlay_embedded: PASS\n");
++    return 0;
++}
+diff --git a/tools/test_spu_overlay_embedded.py b/tools/test_spu_overlay_embedded.py
+new file mode 100644
+index 00000000..a43b23ee
+--- /dev/null
++++ b/tools/test_spu_overlay_embedded.py
+@@ -0,0 +1,29 @@
++"""Embedded relocatable SPU modules found inside a streamed bundle (spu_overlay_register_embedded_reloc)."""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: SPU workload fixtures require POSIX pthreads')
++    raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]
++spu = root / 'runtime/spu'
++common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
++          'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
++          'spurs_policy_blob_weak.c', 'spu_interp.c']
++with tempfile.TemporaryDirectory(prefix='spu-overlay-embedded-') as tmp:
++    binary = Path(tmp) / 'test_spu_overlay_embedded'
++    command = [os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++               '-I' + str(root / 'include'), '-I' + str(spu),
++               '-I' + str(root / 'runtime/platform'),
++               str(spu / 'tests' / 'test_spu_overlay_embedded.c'),
++               str(root / 'libs/spurs/spurs_taskset.c')]
++    command += [str(spu / c) for c in common]
++    command += [str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm']
++    subprocess.run(command + ['-o', str(binary)], check=True)
++    result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
++    print(result.stdout.strip())
++    if result.returncode:
++        print(result.stderr[-2500:])
++        raise SystemExit('test_spu_overlay_embedded: FAIL')
+-- 
+2.56.1
+

@@ -1,0 +1,242 @@
+From 2ddcdc5d13fde08265a1e275462b9afeb6946d97 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:55:01 +0100
+Subject: [PATCH] SPURS: put the taskset's workload id in a task's kernel
+ context
+
+spurs_pm_build_context never set the SPURS kernel context's
+wklCurrentId (LS 0x1DC) or wklCurrentUniqueId (LS 0x1D8), so they read 0.
+The SPU task library builds a task's waiter id as
+(wklCurrentId << 8) | taskId and hands it to PPU code (an LFQueue the
+task waits on). The waker resolves the wid through the SPURS instance's
+wklInfo[wid].arg to the taskset and then signals the task. With wid 0 it
+got the title's own wid-0 workload argument instead of the taskset and
+failed with CELL_SPURS_TASK_ERROR_INVAL, even after tasksets got real
+workload ids.
+
+The context now carries the taskset's wid (+0x74) and the uniqueId byte
+of its wklInfo entry.
+
+Test: tools/test_spurs_task_waiter_id.py models the waker's checks on
+the guest bytes and runs the real spurs_pm_build_context.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/spurs/spurs_pm.c              |  20 ++++
+ tests/test_spurs_task_waiter_id.c  | 145 +++++++++++++++++++++++++++++
+ tools/test_spurs_task_waiter_id.py |  20 ++++
+ 3 files changed, 185 insertions(+)
+ create mode 100644 tests/test_spurs_task_waiter_id.c
+ create mode 100644 tools/test_spurs_task_waiter_id.py
+
+diff --git a/libs/spurs/spurs_pm.c b/libs/spurs/spurs_pm.c
+index cfc5acd9..8f695930 100644
+--- a/libs/spurs/spurs_pm.c
++++ b/libs/spurs/spurs_pm.c
+@@ -97,6 +97,26 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
+         ls[0x1E4] = 'T'; ls[0x1E5] = 'K';
+         ls[0x1E6] = 'T'; ls[0x1E7] = 'K';
+         ls[0x1E8] = 'T'; ls[0x1E9] = 'K';
++
++        /* wklCurrentUniqueId (0x1D8) and wklCurrentId (0x1DC): the kernel
++         * sets them to the workload it is running, here the taskset's own
++         * (CSTS_WID). The SPU task library builds a task's waiter id as
++         * (wklCurrentId << 8) | taskId (taskId from STC_TASK_ID) and hands it
++         * to PPU code, e.g. an LFQueue consumer that waits. The waker maps the
++         * wid back through the instance's wklInfo[wid].arg. Left at 0, every
++         * waiter named wid 0, so the lookup found the title's wid-0 workload
++         * instead of the taskset and failed with CELL_SPURS_TASK_ERROR_INVAL.
++         * uniqueId is the wklInfo entry's byte (+0x14; wklInfo1 at 0xB00 for
++         * wid < 16, wklInfo2 at 0x1000 for 16..31, 0x20 bytes each). */
++        const uint32_t wid = vm_read32(taskset_ea + CSTS_WID);
++        uint32_t unique_id = wid;
++        if (spurs_lo && wid < 32) {
++            const uint32_t info = spurs_lo + (wid < 16 ? 0xB00u + wid * 0x20u
++                                                       : 0x1000u + (wid - 16) * 0x20u);
++            unique_id = vm_read8(info + 0x14);
++        }
++        LS_BE32(0x1D8, unique_id);
++        LS_BE32(0x1DC, wid);
+     }
+ 
+     /* DMA the selected task's TaskInfo (48 bytes) into LS 0x2780 (the kernel temp area).
+diff --git a/tests/test_spurs_task_waiter_id.c b/tests/test_spurs_task_waiter_id.c
+new file mode 100644
+index 00000000..53b67b0d
+--- /dev/null
++++ b/tests/test_spurs_task_waiter_id.c
+@@ -0,0 +1,145 @@
++/* A taskset task names its own workload in the waiter ids it hands out.
++ *
++ * The SPU task library builds a task's waiter id as
++ * (kernel wklCurrentId at LS 0x1DC) << 8 | taskId (LS 0x27D4) and passes it to
++ * PPU code, e.g. an LFQueue it waits on. The PPU side that wakes the task
++ * (owner = SPURS | 1) resolves it in two steps:
++ *   1. wid -> workload data: SPURS non-null and 128-byte aligned, wid below 16
++ *      (32 with SF1_32_WORKLOADS in flags1 at +0x74), its wklEnabled bit
++ *      (be u32 at +0xB0), the be u32 at +0xD6C zero; the answer is
++ *      wklInfo[wid].arg (be u64 at +0x08; wklInfo1 at +0xB00, wklInfo2 at
++ *      +0x1000, 0x20 bytes each), taken as the taskset EA.
++ *   2. signal task taskId of that taskset: taskset non-null and 128-byte
++ *      aligned, taskId < 128, the taskset's own wid (+0x74) < 32, and in the
++ *      bitset word holding taskId: the task's enabled bit set, no
++ *      running&waiting, no ready&pending_ready, no bit of running|ready|
++ *      pending_ready|waiting|signalled outside enabled.
++ * The HLE built the task's context without wklCurrentId, so every waiter id
++ * said wid 0, step 1 returned the title's wid-0 workload data and step 2
++ * rejected it. This models those checks on the guest bytes (no firmware code)
++ * and runs the real spurs_pm_build_context. */
++#include "../libs/spurs/cellSpurs.c"
++#include <assert.h>
++#include "../runtime/spu/spu_coherency.h"
++
++void spu_indirect_branch(spu_context*);
++uint8_t* vm_base;
++uint32_t ppu_vm_size=0x20000;
++int g_resv_store_active;
++uint32_t g_ww_lo,g_ww_hi,g_barrier_sync_watch;
++uint32_t g_spu_image_src_ea,g_spu_image_ls_start,g_spu_image_span;
++unsigned long long ps3_ms_now(void) { LARGE_INTEGER n,f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f); return n.QuadPart*1000/f.QuadPart; }
++void ppu_resv_break_store(uint64_t ea) {(void)ea;}
++void ps3_ww_report_inline(uint32_t a,uint64_t v,int w){(void)a;(void)v;(void)w;}
++void sys_event_queue_cancel_by_id(u32 id) {(void)id;}
++void sys_event_queue_uncancel_by_id(u32 id) {(void)id;}
++void (*g_rsx_main_release_hook)(uint32_t line);   /* libs/video/rsx_commands.c */
++void ydkj_wake_all_event_flags(void) {}
++void spu_thread_publish_ctx(uint32_t tid,void* ctx){(void)tid;(void)ctx;}
++int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init) { vm_write32(id_out, 7u); (void)init; return 0; }
++
++static void exit_policy(spu_context* c)
++{
++    c->pc=SPURS_PM_EXIT_TO_KERNEL_LS; spu_indirect_branch(c);
++}
++
++#define SPURS   0x1000u     /* CellSpurs, 4096 bytes */
++#define WID_OUT 0x8000u
++#define PM      0x9000u
++#define TS      0x4000u     /* CellSpursTaskset (0x1900) */
++#define WKLDATA 0x6000u     /* the title's own wid-0 workload argument */
++
++#define E_INVAL 0x80410902u
++#define E_SRCH  0x80410905u
++#define E_NULL  0x80410911u
++#define E_ALIGN 0x80410910u
++#define E_STAT  0x8041090Fu
++
++static u32 be32_ls(const u8* ls, u32 o)
++{ return (u32)ls[o]<<24 | (u32)ls[o+1]<<16 | (u32)ls[o+2]<<8 | ls[o+3]; }
++
++/* Step 1 (task error codes, as the waker reports them). */
++static u32 wid_to_taskset(u32 spurs, u32 wid, u32* ts)
++{
++    if (!spurs) return E_NULL;
++    if (spurs&0x7F) return E_ALIGN;
++    if (wid>=((vm_read8(spurs+0x74)&0x40)?32u:16u)) return E_INVAL;
++    if (!(vm_read32(spurs+0xB0)&(0x80000000u>>wid))) return E_SRCH;
++    if (vm_read32(spurs+0xD6C)) return E_STAT;
++    *ts=(u32)vm_read64((wid<16 ? spurs+0xB00+wid*0x20 : spurs+0x1000+(wid-16)*0x20)+0x08);
++    return 0;
++}
++
++/* Step 2, up to (not including) the bit update. */
++static u32 signal_check(u32 ts, u32 task)
++{
++    if (!ts) return E_NULL;
++    if (ts&0x7F) return E_ALIGN;
++    if (task>127 || vm_read32(ts+0x74)>31) return E_INVAL;
++    const u32 o=(task/32)*4, bit=0x80000000u>>(task%32);
++    const u32 run=vm_read32(ts+0x00+o), rdy=vm_read32(ts+0x10+o), pend=vm_read32(ts+0x20+o),
++              en=vm_read32(ts+0x30+o), sig=vm_read32(ts+0x40+o), wait=vm_read32(ts+0x50+o);
++    if ((run&wait) | (rdy&pend) | ((run|rdy|pend|wait|sig)&~en) | !(en&bit)) return E_SRCH;
++    return 0;
++}
++
++static u32 wake(u32 spurs, u32 waiter)
++{
++    u32 ts=0, rc=wid_to_taskset(spurs,waiter>>8,&ts);
++    return rc ? rc : signal_check(ts,waiter&0xFF);
++}
++
++int main(void)
++{
++    vm_base=calloc(1,ppu_vm_size);assert(vm_base);
++    memset(vm_base+PM,0x11,16);
++    spu_workload_register_img(spu_workload_fingerprint(vm_base+PM,16),exit_policy,77,"waiter id fixture");
++    assert(cellSpursInitialize((CellSpurs*)(uintptr_t)SPURS,2,0,0,0)==0);
++
++    /* The title's own workload holds wid 0; its argument is not a taskset
++     * (its +0x74 word is large, like any non-taskset object may have). */
++    vm_write32(WKLDATA+0x74,0x12345678u);
++    assert(cellSpursAddWorkload((CellSpurs*)(uintptr_t)SPURS,(u32*)(uintptr_t)WID_OUT,(void*)(uintptr_t)PM,16,WKLDATA,NULL,1,1)==0);
++    assert(vm_read32(WID_OUT)==0);
++
++    assert(cellSpursCreateTaskset((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS,0,NULL,0)==0);
++    const u32 wid=vm_read32(TS+CSTS_WID);
++    assert(wid>0 && wid<16);
++    /* Task 3 enabled and ready, as the runtime leaves a task that waits. */
++    const u32 task=3;
++    spurs_bitset_set(TS+CSTS_ENABLED,task);
++    spurs_bitset_set(TS+CSTS_READY,task);
++
++    /* The task's context, as the runtime builds it before running the task. */
++    u8* ls=calloc(1,0x40000); assert(ls);
++    spurs_pm_build_context(ls,TS,task,0,0);
++    assert(be32_ls(ls,0x27D4)==task);
++    assert(be32_ls(ls,0x1DC)==wid);                         /* wklCurrentId */
++    assert(be32_ls(ls,0x1D8)==vm_read8(SPURS+0xB00+wid*0x20+0x14)); /* wklCurrentUniqueId */
++    const u32 waiter=(be32_ls(ls,0x1DC)<<8)|be32_ls(ls,0x27D4);
++    printf("taskset wid=%u, waiter id=0x%08X\n",wid,waiter);
++    puts("the task context carries the taskset's workload id PASS");
++
++    /* The waker resolves that waiter id to the taskset and passes every check. */
++    u32 ts=0;
++    assert(wid_to_taskset(SPURS,waiter>>8,&ts)==0 && ts==TS);
++    assert(wake(SPURS,waiter)==0);
++    /* The old waiter id (wid 0) resolved to the title's workload and failed. */
++    assert(wid_to_taskset(SPURS,0,&ts)==0 && ts==WKLDATA);
++    assert(wake(SPURS,task)==E_INVAL);
++    puts("the waiter id resolves to the taskset and passes the signal checks PASS");
++
++    /* A context rebuilt in a reused local store is refreshed, not left stale. */
++    memset(ls+0x1D8,0xAB,8);
++    spurs_pm_build_context(ls,TS,task,0,0);
++    assert(be32_ls(ls,0x1DC)==wid);
++
++    free(ls);
++    for (unsigned i=0;i<3000;i++) {
++        s32 rc=cellSpursFinalize((CellSpurs*)(uintptr_t)SPURS);
++        if (!rc) break;
++        assert((u32)rc==CELL_SPURS_CORE_ERROR_BUSY); Sleep(1);
++        assert(i+1<3000);
++    }
++    free(vm_base); return 0;
++}
+diff --git a/tools/test_spurs_task_waiter_id.py b/tools/test_spurs_task_waiter_id.py
+new file mode 100644
+index 00000000..1e72db6a
+--- /dev/null
++++ b/tools/test_spurs_task_waiter_id.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""A taskset task's context names the taskset's workload id, so its waiter ids resolve to the taskset."""
++import os, platform, subprocess, tempfile
++from pathlib import Path
++if os.name == 'nt':
++    print('SKIP: POSIX fixture'); raise SystemExit(0)
++r=Path(__file__).resolve().parents[1]
++with tempfile.TemporaryDirectory(prefix='spurs-task-waiter-id-') as tmp:
++    out=Path(tmp)/'test'
++    units=['spu_channels','spu_drain','spu_lockstep','spu_coherency','spu_workload',
++           'spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap',
++           'spurs_policy_blob_weak','spu_interp']
++    subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',
++        '-ffunction-sections','-fdata-sections',
++        '-Wl,-dead_strip' if platform.system()=='Darwin' else '-Wl,--gc-sections',
++        '-I'+str(r/'include'),'-I'+str(r/'runtime/spu'),'-I'+str(r/'runtime/platform'),
++        str(r/'tests/test_spurs_task_waiter_id.c'),str(r/'libs/spurs/spurs_taskset.c'),str(r/'libs/spurs/spurs_pm.c'),
++        *[str(r/'runtime/spu'/f'{u}.c') for u in units],
++        str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
++    subprocess.run([str(out)],check=True,timeout=15)
+-- 
+2.56.1
+
