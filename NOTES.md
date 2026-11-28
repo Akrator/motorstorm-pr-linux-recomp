@@ -301,3 +301,8 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   Next: capture the branch that reaches 0x19800 (the SPU pc history / lr at the halt: the runtime prints "last dispatched PCs" for
   unlifted branches; add the same for synthesised stops if needed) and check whether it comes from relocated or interpreted code.
   Helper A (complete PIC entries, removes the interpreter from this path) and Helper B (guest WAITING bit) are running.
+- **Helper B (patch 0009):** `spu_taskset_wait_signal` now marks the task WAITING in the guest taskset while parked
+  (RUNNING cleared while parked and restored after, READY kept, no WAITING if a signal is already latched) and clears it
+  on resume, under the lock-line with a coherency notify. A task's exit also clears its SIGNALLED/WAITING bits.
+  Test `tools/test_spurs_taskset_waiting.py`; suite 195/195. Boot 50: 16 pushes OK, bridge 0, no firmware wake errors,
+  no PM-not-lifted. The MultiStream handshake is unchanged (still 9 rounds).

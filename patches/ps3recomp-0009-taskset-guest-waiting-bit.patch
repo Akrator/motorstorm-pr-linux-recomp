@@ -1,0 +1,463 @@
+From 178b106a995a0e46a05b23a3f11f730d94e5f1c1 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:21:04 +0100
+Subject: [PATCH] SPURS: mark a task parked in WAIT_SIGNAL as WAITING in the
+ guest taskset
+
+spu_taskset_wait_signal parked the task's host thread but left the guest
+bitsets saying the task was ready, enabled and not waiting. Firmware code the
+port runs reads them: libsre's send-signal takes its wake-up path only when
+the task's WAITING bit was set, and refuses (SRCH) a word where a task is
+both running and waiting, ready and pending-ready, or has a bit outside
+ENABLED (MotorStorm: Pacific Rift showed a parked task with waiting=0).
+
+While parked the bitsets now read as the policy module leaves a task it
+switched out in WAIT_SIGNAL: WAITING set, RUNNING clear (cleared if it was
+set, restored on resume), READY/PENDING_READY/ENABLED untouched. A signal
+already latched at entry returns at once without entering WAITING. On
+resume the signal is consumed and WAITING cleared in one step; a wait
+drained by LBP_WS_DRAIN also leaves WAITING. Each change is one
+read-modify-write of the line under the lock-line lock followed by a
+coherency notify, so a PPU lwarx/stwcx or SPU GETLLAR/PUTLLC send-signal in
+flight retries and sees it. The host still tracks running tasks in
+ts_running(), so the scheduler never restarts a parked task.
+
+A task that exits now also has its SIGNALLED and WAITING bits cleared, as
+the policy module does, so a latched signal does not sit outside ENABLED.
+
+Test: tools/test_spurs_taskset_waiting.py parks tasks on host threads,
+checks WAITING and the firmware's consistency rules, and resumes them with a
+firmware-style guest lwarx/stwcx signal, spu_taskset_signal_task and the
+drain timeout.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/workflows/linux.yml                   |   6 +
+ runtime/spu/spu_workload.c                    |  72 +++++-
+ .../spu/tests/test_spu_taskset_elf_flags.c    |   7 +
+ .../spu/tests/test_spurs_taskset_waiting.c    | 233 ++++++++++++++++++
+ tools/test_spurs_taskset_waiting.py           |  33 +++
+ 5 files changed, 349 insertions(+), 2 deletions(-)
+ create mode 100644 runtime/spu/tests/test_spurs_taskset_waiting.c
+ create mode 100644 tools/test_spurs_taskset_waiting.py
+
+diff --git a/.github/workflows/linux.yml b/.github/workflows/linux.yml
+index 83842efb..b19ba413 100644
+--- a/.github/workflows/linux.yml
++++ b/.github/workflows/linux.yml
+@@ -580,6 +580,12 @@ jobs:
+             -lpthread -lm
+           /tmp/test_spurs_signalled_atomic
+ 
++      # A task parked in WAIT_SIGNAL must read as WAITING in the guest taskset:
++      # libsre's send-signal takes its wake-up path only for a waiting task and
++      # refuses (SRCH) a running-and-waiting one.
++      - name: Run the SPURS taskset WAITING bit test
++        run: CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_spurs_taskset_waiting.py
++
+       # The host's task-id search, task registration and task exit against each
+       # other on the taskset's bitset line. A plain read then write undid a task
+       # exit, so the exited task's enabled bit came back and JoinTask2 hung.
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index ae8a7578..279f268e 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -616,6 +616,11 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+         ts[0x10 + done_task / 8] &= (uint8_t)~m;
+         ts[0x20 + done_task / 8] &= (uint8_t)~m;
+         ts[0x30 + done_task / 8] &= (uint8_t)~m;
++        /* SIGNALLED and WAITING too, as the policy module does on exit: a bit
++         * left outside ENABLED makes libsre's send-signal refuse (SRCH) every
++         * task sharing the word. */
++        ts[0x40 + done_task / 8] &= (uint8_t)~m;
++        ts[0x50 + done_task / 8] &= (uint8_t)~m;
+         if (run) run[done_task / 8] &= (uint8_t)~m;
+     }
+     for (uint32_t t = 0; t < 128 && run; t++) {
+@@ -1384,6 +1389,63 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
+     spu_lockline_unlock();
+ }
+ 
++/* Keep the guest taskset's WAITING bitset in step with a task parked in
++ * WAIT_SIGNAL on the host.
++ *
++ * Firmware code the port runs reads it. libsre's send-signal sets the task's
++ * SIGNALLED bit in a reservation loop over the taskset's first line and takes
++ * its wake-up path only when the task's WAITING bit was set; it refuses with
++ * SRCH when any task of the word is both running and waiting (or ready and
++ * pending-ready, or has a bit outside ENABLED). The host park never set
++ * WAITING, so a parked task looked runnable (ready=enabled=1, waiting=0).
++ *
++ * While parked, the bitsets are what the real policy module leaves for a task
++ * it has switched out in WAIT_SIGNAL: WAITING set, RUNNING clear, READY and
++ * PENDING_READY untouched (ready & waiting is a valid state; the task stays
++ * ready and becomes selectable again once signalled). The port does not
++ * normally set the guest RUNNING bit -- it tracks running tasks host-side in
++ * ts_running(), which is what spu_taskset_start_pending consults, so a parked
++ * task is never started twice -- but if something did set it, it is cleared
++ * for the wait and set again on resume.
++ *
++ * enter=1: unless SIGNALLED is already latched (the wait returns at once, as
++ * the real syscall does without switching the task out), set WAITING and
++ * clear RUNNING; returns a token for the matching leave (bit 0: the task went
++ * to WAITING, bit 1: RUNNING was cleared here).
++ * enter=0: consume SIGNALLED when `consume`, clear WAITING, restore RUNNING
++ * from the token -- one atomic step, so an observer never sees the task
++ * signalled-and-waiting after it resumed.
++ *
++ * All of it is one read-modify-write of the line under the lock-line lock,
++ * then every reservation on the line is dropped (PPU lwarx and SPU GETLLAR),
++ * so a send-signal in flight retries and sees the new WAITING bit. Must not be
++ * called with s_sig_lock held (the notify takes it). */
++static unsigned spu_taskset_wait_mark(uint32_t taskset_ea, uint32_t taskId,
++                                      int enter, int consume, unsigned token)
++{
++    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
++    extern void spu_coh_notify_write(uint32_t);
++    extern uint8_t* vm_base;
++    uint8_t* ts = vm_base + taskset_ea;
++    const uint32_t byte = taskId / 8u;
++    const uint8_t m = (uint8_t)(0x80u >> (taskId % 8u));
++    unsigned out = 0;
++    spu_lockline_lock();
++    if (enter) {
++        if (!(ts[CSTS_SIGNALLED + byte] & m)) {
++            ts[CSTS_WAITING + byte] |= m; out |= 1u;
++            if (ts[CSTS_RUNNING + byte] & m)    { ts[CSTS_RUNNING + byte] &= (uint8_t)~m; out |= 2u; }
++        }
++    } else {
++        if (consume) ts[CSTS_SIGNALLED + byte] &= (uint8_t)~m;
++        if (token & 1u) ts[CSTS_WAITING + byte] &= (uint8_t)~m;
++        if (token & 2u) ts[CSTS_RUNNING + byte] |= m;
++    }
++    if (!enter || out) spu_coh_notify_write(taskset_ea);
++    spu_lockline_unlock();
++    return out;
++}
++
+ /* Wake WAIT_SIGNAL sleepers when the signalled line is written, including by
+  * guest SPU/PPU atomics that bypass spu_taskset_signal_task. Coherence calls
+  * this with lock-line held; the guest bit remains the only predicate. */
+@@ -1574,6 +1636,10 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+     spu_lockline_lock();
+     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
+     spu_lockline_unlock();
++    /* After the watch is armed, so a signal that sees WAITING and is written
++     * right after still wakes this thread; before s_sig_lock, which the
++     * notify takes. */
++    const unsigned wait_token = spu_taskset_wait_mark(taskset_ea, taskId, 1, 0, 0);
+ #ifdef _WIN32
+     AcquireSRWLockExclusive(&s_sig_lock);
+     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
+@@ -1603,8 +1669,10 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+     spu_lockline_lock();
+     spu_coh_watch_remove(&watch);
+     spu_lockline_unlock();
+-    /* Signals coalesce in the bit, so consuming it outside s_sig_lock loses none. */
+-    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
++    /* Signals coalesce in the bit, so consuming it outside s_sig_lock loses
++     * none. Consumed together with leaving WAITING: a drained wait leaves the
++     * bit (no signal came) but still leaves WAITING. */
++    spu_taskset_wait_mark(taskset_ea, taskId, 0, !drained, wait_token);
+     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
+         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
+diff --git a/runtime/spu/tests/test_spu_taskset_elf_flags.c b/runtime/spu/tests/test_spu_taskset_elf_flags.c
+index 6d7a3228..794b3618 100644
+--- a/runtime/spu/tests/test_spu_taskset_elf_flags.c
++++ b/runtime/spu/tests/test_spu_taskset_elf_flags.c
+@@ -102,6 +102,13 @@ int main(void)
+     CHECK(vm_base[TASKSET + 0x10] == 0 && vm_base[TASKSET + 0x20] == 0 &&
+           vm_base[TASKSET + 0x30] == 0 && s_ts_run[0].running[0] == 0,
+           "real exiting task ready/pending/enabled/run state is cleared");
++    /* A latched signal or WAITING left behind would sit outside ENABLED, and
++     * libsre's send-signal refuses every task of that word (SRCH). */
++    setup(1, 0); ts_running(TASKSET)[0] = 0x80;
++    vm_base[TASKSET + 0x40] = 0xC0; vm_base[TASKSET + 0x50] = 0x80;
++    spu_taskset_task_exited(TASKSET, 0);
++    CHECK(vm_base[TASKSET + 0x40] == 0x40 && vm_base[TASKSET + 0x50] == 0,
++          "exiting task's signalled/waiting bits are cleared, another task's kept");
+     free(vm_base);
+     printf("taskset ELF address flags: %u passed, %u failed\n", passed, failed);
+     return failed ? 1 : 0;
+diff --git a/runtime/spu/tests/test_spurs_taskset_waiting.c b/runtime/spu/tests/test_spurs_taskset_waiting.c
+new file mode 100644
+index 00000000..a406b12d
+--- /dev/null
++++ b/runtime/spu/tests/test_spurs_taskset_waiting.c
+@@ -0,0 +1,233 @@
++/*
++ * A SPURS task parked in WAIT_SIGNAL is WAITING in the guest taskset
++ * (runtime/spu/spu_workload.c, spu_taskset_wait_signal).
++ *
++ * The host parks the task's thread on a condition variable. The guest's view
++ * of that task is the taskset's bitsets, and firmware code the port runs reads
++ * them: libsre's send-signal sets the task's SIGNALLED bit in a reservation
++ * loop, takes its wake-up path only when the task's WAITING bit was set, and
++ * refuses (SRCH) when a word of the bitsets is inconsistent -- a task both
++ * running and waiting, ready and pending-ready, or any bit outside ENABLED.
++ * The park never set WAITING, so a parked task read as ready, enabled and not
++ * waiting (MotorStorm: Pacific Rift).
++ *
++ * Asserted here, with the waiter on its own host thread as a lifted task is:
++ *  - while parked, WAITING is set, RUNNING clear (cleared if it was set),
++ *    READY/PENDING_READY/ENABLED untouched, and the bitsets pass the
++ *    firmware's consistency check;
++ *  - a firmware-style signal (a PPU lwarx/stwcx loop on the SIGNALLED word, not
++ *    spu_taskset_signal_task) sees WAITING, resumes the task promptly, and
++ *    WAITING is clear and RUNNING restored afterwards;
++ *  - spu_taskset_signal_task resumes it the same way;
++ *  - a signal latched before the wait never makes the task WAITING;
++ *  - a wait drained by LBP_WS_DRAIN leaves WAITING too.
++ *
++ * Run by tools/test_spurs_taskset_waiting.py.
++ */
++#include "../../ppu/ppu_memory.h"
++#include "../spu_coherency.h"
++#include "../spu_workload.h"
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size = 0x20000;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi, g_barrier_sync_watch;
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++int g_resv_open_active = 0;
++void ppu_resv_open_note(ppu_context* ctx, uint32_t ea) { (void)ctx; (void)ea; }
++void ppu_resv_open_done(ppu_context* ctx) { (void)ctx; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++unsigned long long ps3_ms_now(void)
++{
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    return (unsigned long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
++}
++extern int  spu_taskset_wait_signal(uint32_t, uint32_t);
++extern void spu_taskset_signal_task(uint32_t, uint32_t);
++extern void spu_taskset_parked_add(uint32_t, uint32_t, uint32_t);
++extern void spu_taskset_parked_del(uint32_t, uint32_t);
++
++enum { RUNNING = 0x00, READY = 0x10, PREADY = 0x20, ENABLED = 0x30,
++       SIGNALLED = 0x40, WAITING = 0x50 };
++#define TS      0x1000u          /* 128-byte aligned taskset */
++#define SRCH    (-1)
++#define PROMPT_MS 250u           /* well under the waiter's 1 s timed wait */
++
++static int g_pass, g_fail;
++static const char* g_cur = "(none)";
++#define TEST(n) g_cur = (n)
++#define CHECK(c) do { if (c) g_pass++; else { g_fail++; \
++    fprintf(stderr, "FAIL: %s\n  at %s:%d: %s\n", g_cur, __FILE__, __LINE__, #c); } } while (0)
++
++static uint32_t word(uint32_t off, uint32_t task) { return vm_read32(TS + off + (task / 32u) * 4u); }
++static int bit(uint32_t off, uint32_t task) { return (word(off, task) & ((1u << 31) >> (task % 32u))) != 0; }
++static void put_bit(uint32_t off, uint32_t task, int on)
++{
++    const uint32_t ea = TS + off + (task / 32u) * 4u, m = (1u << 31) >> (task % 32u);
++    vm_write32(ea, on ? (vm_read32(ea) | m) : (vm_read32(ea) & ~m));
++}
++
++/* The checks libsre's send-signal makes over every word of the bitsets. */
++static int consistent(void)
++{
++    for (uint32_t w = 0; w < 4; w++) {
++        const uint32_t run = vm_read32(TS + RUNNING + 4 * w), rdy = vm_read32(TS + READY + 4 * w);
++        const uint32_t pr = vm_read32(TS + PREADY + 4 * w), en = vm_read32(TS + ENABLED + 4 * w);
++        const uint32_t sig = vm_read32(TS + SIGNALLED + 4 * w), wt = vm_read32(TS + WAITING + 4 * w);
++        if ((run & wt) || (rdy & pr) || ((sig | wt | pr | run | rdy) & ~en)) return 0;
++    }
++    return 1;
++}
++
++/* Firmware-style send-signal: a guest PPU reservation loop on the task's
++ * SIGNALLED word. Returns SRCH for an inconsistent taskset, else 1 when the
++ * firmware would take its wake-up path (the task was waiting), 0 when not. */
++static int fw_send_signal(uint32_t task)
++{
++    ppu_context ctx = {0};
++    const uint32_t m = (1u << 31) >> (task % 32u), w = (task / 32u) * 4u;
++    for (;;) {
++        const uint32_t sig = ppu_lwarx(&ctx, TS + SIGNALLED + w);
++        const uint32_t run = vm_read32(TS + RUNNING + w), rdy = vm_read32(TS + READY + w);
++        const uint32_t pr = vm_read32(TS + PREADY + w), en = vm_read32(TS + ENABLED + w);
++        const uint32_t wt = vm_read32(TS + WAITING + w);
++        if ((run & wt) || (rdy & pr) || ((sig | wt | pr | run | rdy) & ~en) || !(en & m)) {
++            ctx.reserve_valid = 0;
++            return SRCH;
++        }
++        if (ppu_stwcx(&ctx, TS + SIGNALLED + w, sig | m)) return (~sig & wt & m) != 0;
++    }
++}
++
++typedef struct { uint32_t task; atomic_int entered, done; } waiter;
++static void* wait_main(void* arg)
++{
++    waiter* w = arg;
++    atomic_store(&w->entered, 1);
++    spu_taskset_parked_add(TS, w->task, 0);   /* as the WAIT_SIGNAL syscall does */
++    spu_taskset_wait_signal(TS, w->task);
++    spu_taskset_parked_del(TS, w->task);
++    atomic_store(&w->done, 1);
++    return NULL;
++}
++/* Start a waiter and wait until it shows as WAITING in the guest. */
++static pthread_t park(waiter* w, uint32_t task)
++{
++    *w = (waiter){ .task = task };
++    pthread_t t; if (pthread_create(&t, NULL, wait_main, w)) abort();
++    while (!atomic_load(&w->entered)) usleep(100);
++    const unsigned long long end = ps3_ms_now() + PROMPT_MS;
++    while (!bit(WAITING, task) && ps3_ms_now() < end) usleep(100);
++    usleep(20000);   /* into the timed wait */
++    return t;
++}
++static int resumed_within(waiter* w, unsigned ms)
++{
++    const unsigned long long end = ps3_ms_now() + ms;
++    while (!atomic_load(&w->done) && ps3_ms_now() < end) usleep(100);
++    return atomic_load(&w->done);
++}
++static void finish(pthread_t t, waiter* w)
++{
++    if (!resumed_within(w, 3000)) { fprintf(stderr, "waiter stuck: %s\n", g_cur); abort(); }
++    pthread_join(t, NULL);
++}
++
++static void reset(void)
++{
++    for (uint32_t off = 0; off < 0x60; off += 4) vm_write32(TS + off, 0);
++    /* Tasks 3 and 5 exist (enabled, ready); 5 shares the word and stays put. */
++    put_bit(ENABLED, 3, 1); put_bit(READY, 3, 1);
++    put_bit(ENABLED, 5, 1); put_bit(READY, 5, 1);
++    put_bit(ENABLED, 40, 1); put_bit(PREADY, 40, 1);
++}
++
++int main(void)
++{
++    /* Every wait drains after 1 s of no signal; the prompt deadlines are far
++     * below that, so only the drain case below ever reaches it. */
++    setenv("LBP_WS_DRAIN", "1", 1);
++    unsetenv("LBP_SPU_SERIAL");
++    vm_base = calloc(1, ppu_vm_size); if (!vm_base) return 2;
++    /* Arm the line as taskset management does, so guest stores take the
++     * coherent path. */
++    spu_lockline_lock(); spu_coh_reserve(NULL, TS); spu_lockline_unlock();
++
++    TEST("parked task is WAITING, consistent; firmware signal resumes it");
++    reset();
++    waiter w; pthread_t t = park(&w, 3);
++    CHECK(!atomic_load(&w.done));
++    CHECK(bit(WAITING, 3));
++    CHECK(!bit(RUNNING, 3));
++    CHECK(bit(READY, 3) && bit(ENABLED, 3) && !bit(PREADY, 3));
++    CHECK(!bit(WAITING, 5) && bit(READY, 5));
++    CHECK(consistent());
++    unsigned long long t0 = ps3_ms_now();
++    CHECK(fw_send_signal(3) == 1);              /* would take the wake-up path */
++    CHECK(resumed_within(&w, PROMPT_MS));
++    if (atomic_load(&w.done)) fprintf(stderr, "  resumed after %llums\n", ps3_ms_now() - t0);
++    finish(t, &w);
++    CHECK(!bit(WAITING, 3) && !bit(SIGNALLED, 3) && !bit(RUNNING, 3));
++    CHECK(bit(READY, 3) && bit(ENABLED, 3));
++    CHECK(consistent());
++    CHECK(fw_send_signal(5) == 0);              /* a task not waiting: no wake */
++    put_bit(SIGNALLED, 5, 0);
++
++    TEST("a guest RUNNING bit is cleared while parked and restored");
++    reset(); put_bit(RUNNING, 3, 1);
++    CHECK(fw_send_signal(3) == 0 && bit(SIGNALLED, 3));   /* running, not waiting */
++    put_bit(SIGNALLED, 3, 0);
++    t = park(&w, 3);
++    CHECK(bit(WAITING, 3) && !bit(RUNNING, 3));
++    CHECK(consistent());
++    CHECK(fw_send_signal(3) == 1);
++    CHECK(resumed_within(&w, PROMPT_MS));
++    finish(t, &w);
++    CHECK(!bit(WAITING, 3) && bit(RUNNING, 3) && !bit(SIGNALLED, 3));
++    CHECK(consistent());
++
++    TEST("spu_taskset_signal_task resumes a WAITING task and clears WAITING");
++    reset();
++    t = park(&w, 3);
++    CHECK(bit(WAITING, 3) && consistent());
++    spu_taskset_signal_task(TS, 3);
++    CHECK(resumed_within(&w, PROMPT_MS));
++    finish(t, &w);
++    CHECK(!bit(WAITING, 3) && !bit(SIGNALLED, 3) && consistent());
++
++    TEST("two waiters in one word: each leaves WAITING on its own signal");
++    reset();
++    waiter w5; pthread_t t5;
++    t = park(&w, 3); t5 = park(&w5, 5);
++    CHECK(bit(WAITING, 3) && bit(WAITING, 5) && consistent());
++    CHECK(fw_send_signal(5) == 1);
++    CHECK(resumed_within(&w5, PROMPT_MS));
++    finish(t5, &w5);
++    CHECK(!bit(WAITING, 5) && bit(WAITING, 3) && !atomic_load(&w.done));
++    CHECK(fw_send_signal(3) == 1);
++    finish(t, &w);
++    CHECK(word(WAITING, 0) == 0 && word(SIGNALLED, 0) == 0 && consistent());
++
++    TEST("a signal latched before the wait never makes the task WAITING");
++    reset(); put_bit(SIGNALLED, 3, 1);
++    CHECK(spu_taskset_wait_signal(TS, 3) == 0);
++    CHECK(!bit(WAITING, 3) && !bit(SIGNALLED, 3) && consistent());
++
++    TEST("a drained wait (LBP_WS_DRAIN) leaves WAITING and restores RUNNING");
++    reset(); put_bit(RUNNING, 3, 1);
++    t = park(&w, 3);
++    CHECK(bit(WAITING, 3) && !bit(RUNNING, 3));
++    finish(t, &w);
++    CHECK(!bit(WAITING, 3) && bit(RUNNING, 3) && !bit(SIGNALLED, 3) && consistent());
++
++    free(vm_base);
++    printf("SPURS taskset WAITING bit: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/tools/test_spurs_taskset_waiting.py b/tools/test_spurs_taskset_waiting.py
+new file mode 100644
+index 00000000..cff8a605
+--- /dev/null
++++ b/tools/test_spurs_taskset_waiting.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""A task parked in WAIT_SIGNAL is WAITING in the guest taskset, consistently."""
++import os
++import platform
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: POSIX thread fixture')
++    raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]
++units = ['spu_channels', 'spu_drain', 'spu_lockstep', 'spu_coherency',
++         'spu_workload', 'spurs_policy', 'spurs_job', 'spu_tsp_weak',
++         'spu_vm_pagemap', 'spurs_policy_blob_weak', 'spu_interp']
++env = {k: v for k, v in os.environ.items()
++       if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
++with tempfile.TemporaryDirectory(prefix='spurs-taskset-waiting-') as tmp:
++    binary = Path(tmp) / 'test_spurs_taskset_waiting'
++    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++                    '-ffunction-sections', '-fdata-sections',
++                    '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
++                    '-I' + str(root / 'include'), '-I' + str(root / 'runtime/spu'),
++                    '-I' + str(root / 'runtime/platform'),
++                    str(root / 'runtime/spu/tests/test_spurs_taskset_waiting.c'),
++                    *[str(root / 'runtime/spu' / f'{u}.c') for u in units],
++                    str(root / 'runtime/platform/win32_compat.c'),
++                    '-pthread', '-lm', '-o', str(binary)], check=True)
++    result = subprocess.run([str(binary)], timeout=30, env=env, capture_output=True, text=True)
++    print(result.stdout.strip())
++    if result.returncode:
++        print(result.stderr[-4000:])
++        raise SystemExit('test_spurs_taskset_waiting: FAIL')
+-- 
+2.56.1
+

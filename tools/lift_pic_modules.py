@@ -39,28 +39,6 @@ def code_segment(elf):
     raise ValueError("no executable PT_LOAD")
 
 
-def function_starts(code, vaddr):
-    """Every function start a caller might branch to: the first instruction that
-    is not a nop/lnop after each `bi $lr` (0x35000000). The modules hand their
-    entry points out at run time (MultiStream calls mstream_dsp_filter at +0x3D0,
-    not only at e_entry), so the ELF entry plus reachable calls is not enough."""
-    words = [struct.unpack(">I", code[i:i + 4])[0] for i in range(0, len(code) - 3, 4)]
-    nops = {0x40200000, 0x00200000}
-    starts = set()
-    for i, w in enumerate(words):
-        if w == 0x35000000:
-            j = i + 1
-            while j < len(words) and words[j] in nops:
-                j += 1
-            if j < len(words):
-                starts.add(vaddr + 4 * j)
-    # The code right after the 16-byte header (vaddr + 0x10, i.e. 0x90) is
-    # itself a call target: in the modules whose e_entry is 0x98 it is a
-    # `bi $lr` stub the engine calls (seen at LS 0x35F10).
-    starts.add(vaddr + 0x10)
-    return sorted(starts)
-
-
 def module_name(elf):
     """The .note.spu_name text, e.g. mstream_dsp_filter.pic, or ''."""
     i = elf.find(b"mstream_dsp_")
@@ -100,11 +78,12 @@ def main():
                         "--base", hex(canon), "--entry", hex(CANON_BASE + entry), "--out", wrapped],
                        check=True, stdout=subprocess.DEVNULL)
         prefix = "pic%02d_" % num
-        extra = ",".join(hex(CANON_BASE + a) for a in function_starts(code, vaddr))
+        # No extra entry points: find_spu_functions.py recognises the modules'
+        # pc-relative function addresses (the entry fills a descriptor with
+        # them -- e.g. multi_compressor_TD's process function at 0xB70) and
+        # stops at the constant pool after the code.
         cmd = [sys.executable, os.path.join(tools, "spu_lifter.py"), wrapped,
                "--auto-functions", wrapped, "--reloc", "--symbol-prefix", prefix, "-o", d]
-        if extra:
-            cmd += ["--extra-funcs", extra]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             sys.stderr.write(r.stdout + r.stderr)
