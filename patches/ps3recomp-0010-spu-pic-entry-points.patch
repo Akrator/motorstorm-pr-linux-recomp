@@ -1,0 +1,557 @@
+From faba62c2c9c372bd2aca780197028150639cc7e9 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:29:19 +0100
+Subject: [PATCH] find_spu_functions: pc-relative entry points and data tails
+ of PIC SPU modules
+
+A position-independent SPU module finds its load delta with a PC-getter
+(`ila $rA, L` + `brsl $rB, .+4`, `sf $rD, $rA, $rB`) and adds it to
+link-time addresses (`ila $rX, Y` + `a $rM, $rX, $rD`). Its entry hands out
+function pointers that way (a descriptor the host calls through), so
+nothing branches to them, and the `ila` immediates are link addresses, not
+addresses of the lifted image, so no existing scan found them.
+
+collect_pic_address_targets() follows that data flow and seeds every
+pc-relative address that looks like a function entry (the straight-line
+run reaches a branch/call/return before any stop or undecodable word, and
+nothing it reaches branches out of the image); the rest are constant-pool
+references. With pic=True (spu_lifter.py --reloc, find_spu_functions.py
+--pic) the code is also bounded by reachability from the entry, symbols
+and those addresses: past the last reached instruction, padding is skipped
+and further functions are kept while they look like code; the first spot
+that does not starts the data tail, which is neither seeded nor lifted.
+The bound is not applied without pic: absolute images use the PC-getter
+too but reach code through tables.
+
+Test: tools/test_spu_pic_entry_points.py (synthetic module).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/find_spu_functions.py        | 278 ++++++++++++++++++++++++++++-
+ tools/spu_lifter.py                |   3 +-
+ tools/test_spu_pic_entry_points.py | 158 ++++++++++++++++
+ 3 files changed, 429 insertions(+), 10 deletions(-)
+ create mode 100644 tools/test_spu_pic_entry_points.py
+
+diff --git a/tools/find_spu_functions.py b/tools/find_spu_functions.py
+index af16afd8..5533893e 100644
+--- a/tools/find_spu_functions.py
++++ b/tools/find_spu_functions.py
+@@ -12,6 +12,10 @@ Seeds the function set from four sources:
+   3. All brsl/brasl targets the disassembler can resolve in the code.
+   4. Addresses loaded into $r0 by `il`/`ila` -- the link-register resume
+      idiom (see collect_link_register_targets).
++  5. In a position-independent image (PC-getter + load delta), the code
++     addresses it forms pc-relatively; the code is then bounded by what is
++     reachable, so a constant pool after it is not lifted
++     (see collect_pic_address_targets / find_code_end).
+ 
+ For each function start without a symbol-provided size, the end is
+ determined by scanning forward until we hit one of:
+@@ -545,6 +549,221 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
+     return targets
+ 
+ 
++# ---------------------------------------------------------------------------
++# Position-independent images: pc-relative code addresses and the data tail
++# ---------------------------------------------------------------------------
++
++# Mnemonics whose first operand is a SOURCE register (or no register at all),
++# so they write nothing a nearest-writer scan must stop at.
++_NON_WRITERS = {
++    "stqd", "stqx", "stqa", "stqr", "wrch",
++    "br", "bra", "brz", "brnz", "brhz", "brhnz",
++    "bi", "biz", "binz", "bihz", "bihnz", "iret",
++    "hbr", "hbra", "hbrr", "stop", "stopd", "nop", "lnop", "sync", "dsync",
++    "mtspr", "mtfpscr", "heq", "heqi", "hgt", "hgti", "hlgt", "hlgti", ".word",
++}
++
++# Words a linker pads between functions / before a constant pool with.
++_PADDING_WORDS = {0x00000000, 0x40200000, 0x4020007F, 0x00200000}
++
++
++def _operands(ins):
++    return [t.strip() for t in ins.operands.split(",") if t.strip()]
++
++
++def _imm(tok):
++    """il renders signed decimal, ila hex."""
++    return int(tok, 16) if tok.lower().startswith(("0x", "-0x")) else int(tok, 10)
++
++
++def _written_reg(ins):
++    """The register `ins` writes, as its operand text ("$r12"), or None."""
++    if ins.mnemonic in _NON_WRITERS:
++        return None
++    ops = _operands(ins)
++    return ops[0] if ops and ops[0].startswith("$r") else None
++
++
++def _immediate_writer(insns, idx, reg, window):
++    """Value of the nearest preceding il/ila writing `reg`, or None if the
++    nearest writer is anything else (or none is within `window`)."""
++    for j in range(idx - 1, max(-1, idx - 1 - window), -1):
++        w = insns[j]
++        if _written_reg(w) != reg:
++            continue
++        if w.mnemonic in ("il", "ila"):
++            try:
++                return _imm(_operands(w)[1])
++            except (IndexError, ValueError):
++                return None
++        return None
++    return None
++
++
++def collect_pic_address_targets(insns, window=32):
++    """Code/data addresses a POSITION-INDEPENDENT image forms pc-relatively.
++
++    Relocatable SPU modules (streamed into local store at whatever address
++    the host picks, e.g. MotorStorm Pacific Rift's mstream_dsp_*.pic) cannot
++    use absolute addresses. They derive the load delta once, with a
++    PC-getter, and add it to link-time addresses:
++
++        a0:  ila  $r19, 0xA8        <- LINK address of the next instruction
++        a4:  brsl $r18, 0xA8        <- PC-getter: r18 = RUN address of 0xA8
++        ...
++        a8:  ila  $r13, 0xB70       <- link address of a function
++        c0:  sf   $r79, $r19, $r18  <- r79 = run - link = load delta
++        c8:  a    $r12, $r13, $r79  <- r12 = run address of 0xB70
++
++    and hand such addresses out as function pointers (the module's entry
++    fills a descriptor with them; the host then calls through it). Nothing
++    branches to 0xB70, and its `ila` immediate is a LINK address, not an
++    address in the lifted image (the lift may be at a different base), so
++    neither the branch scan nor the ila-immediate scans find it.
++
++    Recogniser: `brsl $rB, .+4` records rB as holding the run address T;
++    `sf $rD, $rA, $rB` whose rA was set by `il`/`ila K` makes rD the delta
++    T - K (image address minus link address); `a $rM, $rX, $rD` (either
++    order) whose rX was set by `il`/`ila Y` forms image address Y + delta.
++    Registers are tracked in program order and forgotten when rewritten.
++
++    Returns (deltas, [(site, target), ...]). A non-empty `deltas` means the
++    image is position-independent. The targets include DATA addresses too
++    (constant pools are addressed the same way); the caller separates them.
++    """
++    pcget = {}        # reg -> run address the PC-getter left in it
++    delta = {}        # reg -> image-minus-link delta it holds
++    deltas = set()
++    out = []
++    for k, ins in enumerate(insns):
++        ops = _operands(ins)
++        m = ins.mnemonic
++        if m == "sf" and len(ops) == 3 and ops[2] in pcget:
++            link = _immediate_writer(insns, k, ops[1], window)
++            if link is not None:
++                d = pcget[ops[2]] - link
++                pcget.pop(ops[0], None)
++                delta[ops[0]] = d
++                deltas.add(d)
++                continue
++        if m == "a" and len(ops) == 3 and (ops[1] in delta or ops[2] in delta):
++            dreg, xreg = (ops[1], ops[2]) if ops[1] in delta else (ops[2], ops[1])
++            y = _immediate_writer(insns, k, xreg, window)
++            if y is not None:
++                out.append((ins.addr, (y + delta[dreg]) & 0x3FFFF))
++        wr = _written_reg(ins)
++        if wr is not None:
++            pcget.pop(wr, None)
++            delta.pop(wr, None)
++        if m in ("brsl", "brasl") and len(ops) == 2:
++            try:
++                if int(ops[1], 16) == ins.addr + 4:
++                    pcget[ops[0]] = ins.addr + 4
++            except ValueError:
++                pass
++    return deltas, out
++
++
++def _direct_target(ins):
++    if ins.mnemonic not in _BRANCH_MNEMONICS:
++        return None
++    ops = _operands(ins)
++    try:
++        return int(ops[-1], 16) if ops and ops[-1].startswith("0x") else None
++    except ValueError:
++        return None
++
++
++def _ends_flow(ins):
++    m = ins.mnemonic
++    if m in ("stop", "stopd"):
++        return not is_resuming_stop(ins)
++    return m in ("bi", "br", "bra", "iret")
++
++
++def reach_code(seeds, insns_by_addr, code_start, code_end, limit=1 << 16):
++    """Recursive descent over direct control flow (fall-through, branches,
++    calls) from `seeds`. Returns (reached addresses, clean), where clean is
++    False if an undecodable word or a branch out of [code_start, code_end)
++    was reached."""
++    seen = set()
++    clean = True
++    work = [s for s in seeds if code_start <= s < code_end]
++    while work and len(seen) < limit:
++        pc = work.pop()
++        while code_start <= pc < code_end and pc not in seen:
++            ins = insns_by_addr.get(pc)
++            if ins is None:
++                break
++            seen.add(pc)
++            if ins.mnemonic == ".word":
++                clean = False
++                break
++            t = _direct_target(ins)
++            if t is not None:
++                if code_start <= t < code_end:
++                    work.append(t)
++                else:
++                    clean = False
++            if _ends_flow(ins):
++                break
++            pc += 4
++    return seen, clean
++
++
++def looks_like_code_entry(addr, insns_by_addr, code_start, code_end):
++    """Can `addr` be a function entry rather than a constant?
++
++    Constant pools beside SPU code are shuffle masks (0x00010203...), small
++    integers and floats; most of them DECODE, so "is a valid instruction" is
++    worthless. They do not, however, form a straight-line run that reaches a
++    control transfer: a mask word is a `stop 0x203`, a small integer a
++    `stop N`. So: the straight-line run from `addr` must reach a branch, call
++    or return before any undecodable word or non-resuming stop, and nothing
++    reachable from `addr` may be undecodable or branch outside the image.
++    """
++    pc = addr
++    while True:
++        ins = insns_by_addr.get(pc)
++        if ins is None or ins.mnemonic == ".word" or not (code_start <= pc < code_end):
++            return False
++        if ins.mnemonic in ("stop", "stopd") and not is_resuming_stop(ins):
++            return False
++        if _direct_target(ins) is not None or ins.mnemonic in _INDIRECT_BR \
++                or ins.mnemonic == "iret":
++            break
++        pc += 4
++    _, clean = reach_code({addr}, insns_by_addr, code_start, code_end)
++    return clean
++
++
++def find_code_end(roots, insns_by_addr, code_start, code_end):
++    """End of the code in an image whose entry points are all known.
++
++    Everything reachable from `roots` is code. After the last reached
++    instruction, padding is skipped and the next word is tried as a further
++    function (one no code in the image reaches -- called from outside, or
++    through a pointer slot); the first spot that does not look like a
++    function entry starts the data tail. Returns (code_hi, tail_entries).
++    """
++    seen, _ = reach_code(roots, insns_by_addr, code_start, code_end)
++    hi = max(seen) + 4 if seen else code_start
++    extra = []
++    while hi < code_end:
++        a = hi
++        while a < code_end and a in insns_by_addr \
++                and insns_by_addr[a].raw in _PADDING_WORDS:
++            a += 4
++        if a >= code_end or not looks_like_code_entry(a, insns_by_addr,
++                                                      code_start, code_end):
++            break
++        extra.append(a)
++        more, _ = reach_code({a}, insns_by_addr, code_start, code_end)
++        seen |= more
++        hi = max(seen) + 4
++    return hi, extra
++
++
+ # Kept for backwards compatibility / call-only counting.
+ def collect_brsl_targets(insns):
+     return {t for ins in insns if ins.mnemonic in ("brsl", "brasl")
+@@ -605,7 +824,12 @@ def find_end(start, insns_by_addr, sorted_starts, code_end):
+     return min(next_start, code_end)
+ 
+ 
+-def detect_functions(buf, base_override=None, verbose=True, raw=False):
++def detect_functions(buf, base_override=None, verbose=True, raw=False, pic=False):
++    """pic=True: the image is position-independent code (spu_lifter.py --reloc).
++    Its pc-relative function addresses are seeded in any case; with pic=True the
++    code is also bounded by reachability, so the constant pool after it is not
++    lifted. Absolute images can carry the PC-getter idiom too (CRT self-checks)
++    while reaching code through tables, so the bound is never applied to them."""
+     if raw:
+         # A raw local-store image: a SPURS job binary, which the title loads
+         # from its own data files as a flat code+data blob rather than as an
+@@ -644,22 +868,52 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False):
+             seed_starts.add(s["addr"])
+             if s["size"] > 0:
+                 sized_funcs.append((s["addr"], s["addr"] + s["size"]))
++
++    # Code addresses formed pc-relatively (function pointers a position-
++    # independent image hands out). For a pic image, also bound the code by
++    # reachability so a constant pool after the last function is not seeded or
++    # lifted as code.
++    code_hi = code_end
++    pic_deltas, pic_refs = collect_pic_address_targets(insns)
++    if pic_deltas:
++        pic_code, pic_data = set(), set()
++        for _site, t in pic_refs:
++            if code_start <= t < code_end and (t & 3) == 0 and \
++                    looks_like_code_entry(t, insns_by_addr, code_start, code_end):
++                pic_code.add(t)
++            else:
++                pic_data.add(t)
++        if pic:
++            code_hi, tail_entries = find_code_end(seed_starts | pic_code,
++                                                  insns_by_addr, code_start, code_end)
++            pic_code |= set(tail_entries)
++            insns = [ins for ins in insns if ins.addr < code_hi]
++        seed_starts |= {t for t in pic_code if t < code_hi}
++        if verbose:
++            print(f"  pc-relative addressing (link delta "
++                  f"{', '.join(f'0x{d:X}' for d in sorted(pic_deltas))}): "
++                  f"pc-relative code address(es) "
++                  f"{', '.join(f'0x{a:X}' for a in sorted(pic_code)) or 'none'}; "
++                  f"data address(es) "
++                  f"{', '.join(f'0x{a:X}' for a in sorted(pic_data)) or 'none'}; "
++                  + (f"code ends at 0x{code_hi:X} ({code_end - code_hi} byte "
++                     f"data tail not lifted)" if pic else "not bounded (no --pic)"))
+     for t in collect_branch_targets(insns):
+-        if code_start <= t < code_end:
++        if code_start <= t < code_hi:
+             seed_starts.add(t)
+     # Link-register resume addresses (`il`/`ila $r0, <code>` + a plain branch to
+     # a stub that returns via `bi $r0`). Require the target to be 4-byte aligned
+     # AND to decode as an instruction, so a scratch use of $r0 that happens to
+     # hold a small constant cannot seed a bogus function.
+     fptr_targets = collect_function_pointer_tables(
+-        buf, elf["phs"], code_start, code_end, insns_by_addr)
++        buf, elf["phs"], code_start, code_hi, insns_by_addr)
+     for t in (collect_link_register_targets(insns)
+               | collect_computed_branch_targets(insns)
+-              | collect_jump_table_targets(insns, code, code_start, code_end)
+-              | collect_ila_continuation_targets(insns, code_start, code_end)
+-              | collect_duff_targets(insns, code_start, code_end)
++              | collect_jump_table_targets(insns, code, code_start, code_hi)
++              | collect_ila_continuation_targets(insns, code_start, code_hi)
++              | collect_duff_targets(insns, code_start, code_hi)
+               | fptr_targets):
+-        if code_start <= t < code_end and (t & 3) == 0 and t in insns_by_addr:
++        if code_start <= t < code_hi and (t & 3) == 0 and t in insns_by_addr:
+             seed_starts.add(t)
+     if fptr_targets and verbose:
+         print(f"  {len(fptr_targets)} data function-pointer-table target(s): "
+@@ -679,7 +933,7 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False):
+         if start in sized_by_start:
+             end = sized_by_start[start]
+         else:
+-            end = find_end(start, insns_by_addr, sorted_starts, code_end)
++            end = find_end(start, insns_by_addr, sorted_starts, code_hi)
+         if end > start:
+             funcs.append((start, end))
+ 
+@@ -726,6 +980,11 @@ def main():
+                    help="input is a raw local-store image (a SPURS job blob), "
+                         "not an ELF: no phdrs, no symbols, so every seed comes "
+                         "from the branch analysis")
++    p.add_argument("--pic", action="store_true",
++                   help="position-independent image (lifted with spu_lifter.py "
++                        "--reloc): bound the code by what its entry and its "
++                        "pc-relative function addresses reach, leaving the "
++                        "constant pool after it out")
+     p.add_argument("--base", type=lambda x: int(x, 0), default=None,
+                    help="Override the .text base address")
+     args = p.parse_args()
+@@ -733,7 +992,8 @@ def main():
+     with open(args.input, "rb") as f:
+         buf = f.read()
+ 
+-    funcs, (text_off, base, size) = detect_functions(buf, args.base, raw=args.raw)
++    funcs, (text_off, base, size) = detect_functions(buf, args.base, raw=args.raw,
++                                                     pic=args.pic)
+ 
+     out_obj = [{"start": s, "end": e} for s, e in funcs]
+     if args.out:
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 1602cc7b..f503404d 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -1285,7 +1285,8 @@ def main() -> None:
+         from find_spu_functions import detect_functions, parse_elf, pick_text, text_image
+         with open(args.auto_functions, "rb") as f:
+             elf_buf = f.read()
+-        funcs, (text_off, base, size) = detect_functions(elf_buf)
++        # --reloc code is position-independent: bound it by reachability too.
++        funcs, (text_off, base, size) = detect_functions(elf_buf, pic=args.reloc)
+         data, _ = text_image(elf_buf, parse_elf(elf_buf)["phs"])
+         if args.base != 0:
+             base = args.base  # caller override
+diff --git a/tools/test_spu_pic_entry_points.py b/tools/test_spu_pic_entry_points.py
+new file mode 100644
+index 00000000..385526a5
+--- /dev/null
++++ b/tools/test_spu_pic_entry_points.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""Position-independent SPU modules: pc-relative entry points and the data tail.
++
++A relocatable SPU module cannot use absolute addresses. It finds its load
++delta with a PC-getter (`ila $rA, L` + `brsl $rB, .+4`, then `sf $rD,$rA,$rB`)
++and adds it to link-time addresses (`ila $rX, Y` + `a $rM,$rX,$rD`). That is
++how its entry hands out function pointers -- code nothing branches to -- and
++how it addresses the constant pool after its code. The module is lifted at a
++base other than its link base, so the `ila` immediates are not image
++addresses either.
++
++find_spu_functions.py (pic=True, as spu_lifter.py --reloc passes) must:
++  * make the pc-relative function address an entry point,
++  * keep a function after the reached code (called from outside) when it
++    looks like code,
++  * stop at the constant pool: no function seeded in it, none running into it
++    -- even when pool words decode as in-range branches,
++and the lift of the module must contain no `.word` (spu_unsupported).
++
++The fixture is synthetic (built here, wrapped with wrap_spu_elf.py).
++
++Usage:
++    python3 tools/test_spu_pic_entry_points.py
++"""
++
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++TOOLS = Path(__file__).resolve().parent
++sys.path.insert(0, str(TOOLS))
++
++from find_spu_functions import (collect_pic_address_targets,  # noqa: E402
++                                detect_functions)
++from spu_disasm import disassemble_spu  # noqa: E402
++from wrap_spu_elf import wrap  # noqa: E402
++
++
++def ila(rt, imm):        return (0x21 << 25) | ((imm & 0x3FFFF) << 7) | rt
++def il(rt, imm):         return (0x081 << 23) | ((imm & 0xFFFF) << 7) | rt
++def rr(op, rt, ra, rb):  return (op << 21) | (rb << 14) | (ra << 7) | rt
++def sf(rt, ra, rb):      return rr(0x040, rt, ra, rb)      # rt = rb - ra
++def a(rt, ra, rb):       return rr(0x0C0, rt, ra, rb)
++def ri10(op, rt, ra, i): return (op << 24) | ((i & 0x3FF) << 14) | (ra << 7) | rt
++def lqd(rt, ra):         return ri10(0x34, rt, ra, 0)
++def stqd(rt, ra):        return ri10(0x24, rt, ra, 0)
++def rel(op, rt, at, to): return (op << 23) | ((((to - at) >> 2) & 0xFFFF) << 7) | rt
++def brsl(rt, at, to):    return rel(0x066, rt, at, to)
++def brz(rt, at, to):     return rel(0x040, rt, at, to)
++def br(at, to):          return rel(0x064, 0, at, to)
++
++
++BI_R0, LNOP, NOP = 0x35000000, 0x00200000, 0x40200000
++
++LINK = 0x80              # link address of the first byte (as in the modules)
++IMAGE = 0x20080          # where the lift places it
++DELTA = IMAGE - LINK
++ENTRY, PROC, TAIL, POOL = 0x90, 0xB0, 0xE0, 0xF0
++
++
++def build():
++    w = {}
++    for i in range(4):                       # 16-byte header, not code
++        w[LINK + 4 * i] = ila(2, 0x1234 + i)
++    # entry: descriptor[0] = run address of PROC
++    w[0x90] = ila(19, 0x98)
++    w[0x94] = brsl(18, 0x94, 0x98)           # PC-getter
++    w[0x98] = ila(13, PROC)
++    w[0x9C] = sf(79, 19, 18)                 # r79 = run - link
++    w[0xA0] = a(12, 13, 79)                  # r12 = run address of PROC
++    w[0xA4] = stqd(12, 3)
++    w[0xA8] = BI_R0
++    w[0xAC] = LNOP
++    # PROC: nothing branches here; reads the pool pc-relatively
++    w[0xB0] = ila(9, 0xB8)
++    w[0xB4] = brsl(126, 0xB4, 0xB8)
++    w[0xB8] = ila(4, POOL)
++    w[0xBC] = sf(126, 9, 126)
++    w[0xC0] = a(4, 4, 126)                   # r4 = run address of POOL (data)
++    w[0xC4] = lqd(5, 4)
++    w[0xC8] = brz(5, 0xC8, 0xD0)
++    w[0xCC] = stqd(5, 3)
++    w[0xD0] = BI_R0
++    w[0xD4] = LNOP
++    w[0xD8] = 0                              # padding
++    w[0xDC] = 0
++    # TAIL: a function nothing in the image reaches (called from outside)
++    w[0xE0] = il(3, -10)
++    w[0xE4] = BI_R0
++    w[0xE8] = LNOP
++    w[0xEC] = NOP
++    # POOL: a shuffle mask, floats, and a word that decodes as an in-range
++    # branch (what used to seed a bogus function inside the pool)
++    pool = [0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F,
++            0x40400000, 0x40400000, 0x00000003, br(POOL + 28, POOL + 4),
++            0x10111213, 0x14151617, 0x18191A1B, 0x1C1D1E1F]
++    for i, v in enumerate(pool):
++        w[POOL + 4 * i] = v
++    end = POOL + 4 * len(pool)
++    return b"".join(struct.pack(">I", w.get(x, NOP)) for x in range(LINK, end, 4)), end
++
++
++class PicEntryPoints(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        code, cls.link_end = build()
++        cls.code = code
++        cls.elf = wrap(code, base=IMAGE, entry=ENTRY + DELTA)
++
++    def test_pc_relative_addresses_recognised(self):
++        insns = disassemble_spu(self.code, IMAGE)
++        deltas, refs = collect_pic_address_targets(insns)
++        self.assertEqual(deltas, {DELTA})
++        self.assertEqual(sorted(t for _, t in refs), [PROC + DELTA, POOL + DELTA])
++
++    def test_entries_and_data_tail(self):
++        funcs, _ = detect_functions(self.elf, verbose=False, pic=True)
++        starts = {s for s, _ in funcs}
++        self.assertIn(ENTRY + DELTA, starts)
++        self.assertIn(PROC + DELTA, starts, "pc-relative function address missed")
++        self.assertIn(TAIL + DELTA, starts, "unreached function before the pool dropped")
++        for s, e in funcs:
++            self.assertLessEqual(e, POOL + DELTA,
++                                 "function 0x%X-0x%X runs into the constant pool" % (s, e))
++        self.assertNotIn(LINK + DELTA, starts)   # header is not code
++
++    def test_not_bounded_without_pic(self):
++        # Absolute images use the PC-getter too (CRT self-checks) but reach code
++        # through tables reachability cannot follow: without pic=True the
++        # pc-relative function address is still seeded, nothing is cut off,
++        # and the in-pool branch still seeds (the old behaviour).
++        funcs, _ = detect_functions(self.elf, verbose=False)
++        starts = {s for s, _ in funcs}
++        self.assertIn(PROC + DELTA, starts)
++        self.assertTrue(any(s >= POOL + DELTA for s in starts))
++
++    def test_lift_has_no_data_words(self):
++        with tempfile.TemporaryDirectory() as td:
++            elf = os.path.join(td, "m.elf")
++            with open(elf, "wb") as f:
++                f.write(self.elf)
++            r = subprocess.run([sys.executable, str(TOOLS / "spu_lifter.py"), elf,
++                                "--auto-functions", elf, "--reloc", "-o", td],
++                               capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++            with open(os.path.join(td, "spu_recomp.c")) as f:
++                src = f.read()
++        self.assertEqual(src.count("spu_unsupported("), 0)
++        self.assertIn("spu_func_%08X(" % (PROC + DELTA), src)
++        self.assertIn("spu_func_%08X(" % (TAIL + DELTA), src)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.56.1
+

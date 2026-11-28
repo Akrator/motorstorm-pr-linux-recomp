@@ -306,3 +306,15 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   on resume, under the lock-line with a coherency notify. A task's exit also clears its SIGNALLED/WAITING bits.
   Test `tools/test_spurs_taskset_waiting.py`; suite 195/195. Boot 50: 16 pushes OK, bridge 0, no firmware wake errors,
   no PM-not-lifted. The MultiStream handshake is unchanged (still 9 rounds).
+- **Helper A (patch 0010 + tools/lift_pic_modules.py):** the DSP modules' e_entry fills a descriptor {init fn, process fn, 1}
+  built with a PC-getter (`brsl` + `sf` delta + `ila`/`a`). `find_spu_functions.py` follows that data flow and, with `--pic`
+  (passed automatically by `spu_lifter.py --reloc`), bounds code before the constant pool. The old "0xBF0" was a FILE
+  offset: the missed entry was multi_compressor_TD's process fn at vaddr **0xB70**; also multi_compressor 0xB18 and
+  pitchshift 0x1888. All 17 modules lift with 0 unsupported. lift_pic_modules.py no longer uses the after-`bi` heuristic.
+  (Note: its port-side edit was swept into commit 9a6a47d by a `git add -A` while helper A was still working; it is
+  consistent with patch 0010 now.) Suite 196/196.
+- **Boot 51 (no SPU_INTERP_UNLIFTED):** 0 unlifted branches; the interpreter is no longer needed. **But the task still halts at
+  LS 0x19800** (synthesised stop on a data buffer). So the interpreter hand-off was NOT the cause. Next: find the branch that
+  targets 0x19800. Candidates: a pc-relative pointer computed by relocated module code with a wrong `reloc_delta`, an indirect
+  call through a slot loaded from data, or a stale return. Approach: add the "last dispatched PCs" + lr dump to the
+  synthesised-stop path (as the unlifted-branch path has), or trace `SPU_DMATRACE` + branch history for img 283218738.
