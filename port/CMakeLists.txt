@@ -212,6 +212,22 @@ set_source_files_properties(wws_pm_register.c PROPERTIES
 #   -O2                 -- the target-wide -O1 exists for the huge PPU TUs; the
 #                          SPU sources are small and decode-hot, so they get
 #                          full optimization. The last -O on the line wins.
+# Firmware MP3 decoder plugin (dev_flash/sys/external/flashMP3.pic) that the
+# MultiStream SPU task streams into LS 0x19800, lifted from the user's own
+# firmware by tools/lift_flashmp3.py into the gitignored fw_private/. Optional:
+# without it the plugin needs SPU_INTERP_UNLIFTED=1.
+set(FLASHMP3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../fw_private/flashmp3" CACHE PATH
+    "Directory with fmp3/spu_recomp.c and flashmp3_register.c from tools/lift_flashmp3.py")
+if(PORT_ENABLE_SPU AND EXISTS "${FLASHMP3_DIR}/fmp3/spu_recomp.c"
+   AND EXISTS "${FLASHMP3_DIR}/flashmp3_register.c")
+    set(FLASHMP3_SOURCES "${FLASHMP3_DIR}/fmp3/spu_recomp.c" "${FLASHMP3_DIR}/flashmp3_register.c")
+    target_sources(${PROJECT_NAME} PRIVATE ${FLASHMP3_SOURCES})
+    list(APPEND SPU_SOURCES ${FLASHMP3_SOURCES})  # include dir, SPU_USE_DISPATCH_MT, -O2 below
+    message(STATUS "flashMP3 lift:   ${FLASHMP3_DIR}")
+else()
+    message(STATUS "flashMP3 lift:   not found in ${FLASHMP3_DIR} (plugin runs interpreted)")
+endif()
+
 if(SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"

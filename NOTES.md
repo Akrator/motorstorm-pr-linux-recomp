@@ -386,3 +386,18 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   main loop's call chain 005346A8 < 00018518 < 00780170), and at run time check which thread should insert (likely a loader/
   resource or the state machine). Compare with what the 106b21d0/106b25c0/16f27fb0 worker threads (guest 006F3B48 <
   009B3528 < 006F4C60, waiting in pthread_cond_wait) are waiting for: they may be the producers, parked on a missing event.
+
+### Session: firmware MP3 plugin lifted (patch 0012); no interpreter needed
+- **Load pattern (helper, from flashMP3.pic + the task's loader at LS 0x76C0, called from 0x7E98):** the task GETs a small
+  load header from the code-slot EA (state block +0x1C) into LS 0x19800 (image EA, first vaddr 0x80, size ~0x10360, entry
+  vaddr 0x74A0 = `decodeFrame`), stores `0x19800 + (entry - first)` into the call slot LS 0x3BBB0 (= 0x20C20), then streams
+  the plugin into LS 0x19800 **in pieces of at most 16 KB** from consecutive EAs.
+- **Toolkit (patch 0012):** embedded relocatable modules may now arrive over several GETs (a pending candidate per context,
+  confirmed when the whole span matches; dropped when other bytes land). Test extended (synthetic bytes only); suite 196/196.
+- **Port:** `tools/lift_flashmp3.py` lifts `.text` (19 functions, 0 unsupported, canon 0x20090, prefix fmp3_, image id
+  0x464D3301) from the user's own firmware into the gitignored `fw_private/flashmp3/`; `port/CMakeLists.txt` compiles it
+  when present (FLASHMP3_DIR). Regenerate: `python tools/lift_flashmp3.py` (defaults to the RPCS3 dev_flash path).
+- **Boot 62 without SPU_INTERP_UNLIFTED:** 0 unlifted branches, 0 synthesised stops, no "no free resident code span";
+  MultiStream healthy (0 BLOCKED, ~8.2k signals, 74 waits). **The interpreter fallback is no longer needed.**
+- **Run line now:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
+- Still open: the main loop waits for the list at 0x106B2670 (+0xC never set), see above; no frame yet.

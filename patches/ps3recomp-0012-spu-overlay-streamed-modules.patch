@@ -1,0 +1,273 @@
+From b477e8bd8f0a19c81283a27823b8aebf52a520d6 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:09:13 +0100
+Subject: [PATCH] SPU: map embedded relocatable modules streamed into LS in
+ several GETs
+
+spu_overlay_register_embedded_reloc() only mapped a module whose whole span
+arrived in one GET. A loader that streams a large position-independent module
+in <=16 KB pieces never satisfied that. Now a GET that carries a module's head
+but not its whole span records a pending candidate (per context, two entries);
+a later GET over the span maps it once the full span in LS matches the
+registered bytes, and drops it if it brings other bytes. A head that arrives
+after the rest is mapped at once. Test: synthetic module streamed in order,
+with a corrupted piece then reloaded, head-last, and head-only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/spu/spu_channels.c                    | 108 ++++++++++++++----
+ runtime/spu/spu_context.h                     |   5 +
+ runtime/spu/tests/test_spu_overlay_embedded.c |  78 ++++++++++++-
+ 3 files changed, 167 insertions(+), 24 deletions(-)
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index bb07e98d..8754c9c9 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2238,39 +2238,101 @@ int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span, uint
+     return 1;
+ }
+ 
++/* Map embedded module `e` as relocatable resident code at LS `at`. 0 = no free slot. */
++static int spu_overlay_map_embedded(spu_context* ctx, const spu_ovl_embedded* e,
++                                    uint32_t at, uint32_t source_ea)
++{
++    int slot = -1;
++    for (unsigned k = 0; k < 4; ++k)   /* same module moved, or a free slot */
++        if (ctx->resident_code[k].image_id == e->image_id) { slot = (int)k; break; }
++    for (unsigned k = 0; slot < 0 && k < 4; ++k)
++        if (!ctx->resident_code[k].image_id) slot = (int)k;
++    if (slot < 0) {
++        static int _n = 0;
++        if (PS3_LOG_FIRST(_n, 8))
++            fprintf(stderr, "[spu-ovl] no free resident code span for embedded image %d at LS 0x%05X\n",
++                    e->image_id, at);
++        return 0;
++    }
++    ctx->resident_code[slot].lsa = at;
++    ctx->resident_code[slot].size = e->span;
++    ctx->resident_code[slot].source_ea = source_ea;
++    ctx->resident_code[slot].image_id = e->image_id;
++    ctx->resident_code[slot].verify_state = 0;
++    ctx->resident_code[slot].source_index = -1;
++    ctx->resident_code[slot].canon = e->canon;
++    spu_dcache_residency_changed(ctx);
++    return 1;
++}
++
++/* A module larger than one GET (a loader streaming it in <=16 KB pieces) is seen
++ * by its head first: remember where, and map it once a later GET completes the
++ * span. A GET over the span that brings other bytes drops the candidate. */
++static void spu_overlay_pend_embedded(spu_context* ctx, int idx, uint32_t at, uint32_t source_ea)
++{
++    int k = -1;
++    for (int j = 0; j < 2 && k < 0; ++j)   /* the same module again */
++        if (ctx->ovl_emb_pending[j].emb == idx + 1) k = j;
++    for (int j = 0; j < 2 && k < 0; ++j)   /* else a free entry */
++        if (!ctx->ovl_emb_pending[j].emb) k = j;
++    if (k < 0) {                            /* else replace the older one */
++        ctx->ovl_emb_pending[0] = ctx->ovl_emb_pending[1];
++        k = 1;
++    }
++    ctx->ovl_emb_pending[k].lsa = at;
++    ctx->ovl_emb_pending[k].source_ea = source_ea;
++    ctx->ovl_emb_pending[k].emb = idx + 1;
++}
++
++static void spu_overlay_check_pending(spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    for (unsigned j = 0; j < 2; ++j) {
++        const int idx = ctx->ovl_emb_pending[j].emb - 1;
++        if (idx < 0) continue;
++        const spu_ovl_embedded* e = &s_ovl_emb[idx];
++        const uint32_t at = ctx->ovl_emb_pending[j].lsa;
++        if (lsa >= at + e->span || lsa + size <= at) continue;   /* not this span */
++        const uint32_t lo = lsa > at ? lsa : at;
++        const uint32_t hi = lsa + size < at + e->span ? lsa + size : at + e->span;
++        if (memcmp(ctx->ls + lo, e->bytes + (lo - at), hi - lo) != 0) {
++            ctx->ovl_emb_pending[j].emb = 0;                   /* overwritten by something else */
++            continue;
++        }
++        if (memcmp(ctx->ls + at, e->bytes, e->span) != 0) continue;   /* more pieces to come */
++        ctx->ovl_emb_pending[j].emb = 0;
++        spu_overlay_map_embedded(ctx, e, at, ctx->ovl_emb_pending[j].source_ea);
++    }
++}
++
+ /* Map every registered embedded module found in the just-copied bytes. */
+ static void spu_overlay_scan_embedded(spu_context* ctx, uint32_t ea, const uint8_t* ls,
+                                       uint32_t lsa, uint32_t size)
+ {
+     const int n = __atomic_load_n(&s_ovl_emb_count, __ATOMIC_ACQUIRE);
+-    if (!n || size < 16) return;
++    if (!n || !size) return;
++    spu_overlay_check_pending(ctx, lsa, size);
++    if (size < 16) return;
+     for (uint32_t off = 0; off + 16 <= size; off += 16) {
+         for (int i = 0; i < n; i++) {
+             const spu_ovl_embedded* e = &s_ovl_emb[i];
+-            if (e->span > size - off || memcmp(ls + off, e->bytes, 16) != 0 ||
+-                memcmp(ls + off, e->bytes, e->span) != 0)
+-                continue;
++            if (memcmp(ls + off, e->bytes, 16) != 0) continue;
+             const uint32_t at = lsa + off;
+-            int slot = -1;
+-            for (unsigned k = 0; k < 4; ++k)   /* same module moved, or a free slot */
+-                if (ctx->resident_code[k].image_id == e->image_id) { slot = (int)k; break; }
+-            for (unsigned k = 0; slot < 0 && k < 4; ++k)
+-                if (!ctx->resident_code[k].image_id) slot = (int)k;
+-            if (slot < 0) {
+-                static int _n = 0;
+-                if (PS3_LOG_FIRST(_n, 8))
+-                    fprintf(stderr, "[spu-ovl] no free resident code span for embedded image %d at LS 0x%05X\n",
+-                            e->image_id, at);
+-                return;
++            if (e->span > size - off) {
++                /* Only the head is in this GET. If the rest is already in LS (the
++                 * head came last) map it now, else wait for the remaining pieces. */
++                if (e->span > SPU_LS_SIZE - at || memcmp(ls + off, e->bytes, size - off) != 0)
++                    continue;
++                if (memcmp(ctx->ls + at, e->bytes, e->span) == 0) {
++                    if (!spu_overlay_map_embedded(ctx, e, at, ea + off)) return;
++                } else {
++                    /* source_ea assumes the pieces come from consecutive EAs */
++                    spu_overlay_pend_embedded(ctx, i, at, ea + off);
++                }
++                off = size;   /* the module runs to the end of this GET */
++                break;
+             }
+-            ctx->resident_code[slot].lsa = at;
+-            ctx->resident_code[slot].size = e->span;
+-            ctx->resident_code[slot].source_ea = ea + off;
+-            ctx->resident_code[slot].image_id = e->image_id;
+-            ctx->resident_code[slot].verify_state = 0;
+-            ctx->resident_code[slot].source_index = -1;
+-            ctx->resident_code[slot].canon = e->canon;
+-            spu_dcache_residency_changed(ctx);
++            if (memcmp(ls + off, e->bytes, e->span) != 0) continue;
++            if (!spu_overlay_map_embedded(ctx, e, at, ea + off)) return;
+             off += (e->span - 16) & ~15u;   /* continue after this module */
+             break;
+         }
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 859aa6bd..75ad908a 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -307,6 +307,11 @@ typedef struct spu_context {
+          * canon + offset, wherever the title placed this copy. 0 = ordinary placed lift. */
+         uint32_t canon;
+     } resident_code[4];
++    /* Embedded relocatable modules (spu_overlay_register_embedded_reloc) whose head
++     * arrived in a GET too short for their whole span: a loader streaming one module
++     * into LS in several GETs. Mapped once the rest of the span matches.
++     * emb = registry index + 1 (0 = free); source_ea is the EA of the head. */
++    struct { uint32_t lsa, source_ea; int emb; } ovl_emb_pending[2];
+     /* Placement minus canonical base of the relocatable code running now (spu_lifter.py
+      * --reloc): lifted relocatable code adds it to every address it derives from its own
+      * pc. Set by the dispatcher on entry into such code; only that code reads it. */
+diff --git a/runtime/spu/tests/test_spu_overlay_embedded.c b/runtime/spu/tests/test_spu_overlay_embedded.c
+index ed08b33d..3fefb041 100644
+--- a/runtime/spu/tests/test_spu_overlay_embedded.c
++++ b/runtime/spu/tests/test_spu_overlay_embedded.c
+@@ -1,7 +1,9 @@
+ /* spu_overlay_register_embedded_reloc(): position-independent modules packed
+  * into one streamed buffer are found by their code bytes at a 16-byte-aligned
+  * offset of the GET, verified over their whole span, and mapped as relocatable
+- * resident code (lsa = where the copy landed, canon = where it was lifted). */
++ * resident code (lsa = where the copy landed, canon = where it was lifted).
++ * A module larger than one GET (streamed in <=16 KB pieces) is mapped once
++ * the remaining pieces complete it. */
+ #include <assert.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -44,6 +46,78 @@ static void fill(uint8_t* p, uint32_t n, uint32_t seed)
+     }
+ }
+ 
++static int find_slot(const spu_context* ctx, int image_id)
++{
++    for (unsigned k = 0; k < 4; k++)
++        if (ctx->resident_code[k].image_id == image_id) return (int)k;
++    return -1;
++}
++
++/* GET `n` bytes of `img` (image offset `from`) to LS `lsa0 + from`, from EA `ea0 + from`. */
++static void get_piece(spu_context* ctx, const uint8_t* img, uint32_t lsa0, uint32_t ea0,
++                      uint32_t from, uint32_t n)
++{
++    memcpy(ctx->ls + lsa0 + from, img + from, n);
++    spu_overlay_note_get(ctx, ea0 + from, ctx->ls + lsa0 + from, n);
++}
++
++/* A loader that streams one large module (behind a 16-byte header) into LS in
++ * <=16 KB GETs, as MotorStorm's MultiStream task does with a decoder plugin. */
++static void test_streamed_module(void)
++{
++    enum { SPAN = 0x9000, IMG = 0x10 + SPAN, PIECE = 0x4000 };
++    static uint8_t mod_c[SPAN], img[IMG], bad[IMG];
++    fill(mod_c, sizeof mod_c, 3);
++    fill(img, 0x10, 4);                     /* header in front of the code */
++    memcpy(img + 0x10, mod_c, SPAN);
++    memcpy(bad, img, IMG);
++    bad[0x10 + 0x5000] ^= 0x5A;             /* differs inside the second piece */
++    assert(spu_overlay_register_embedded_reloc(mod_c, SPAN, 0x20090, 905));
++    const uint32_t lsa0 = 0x19800, ea0 = 0x13200000u;
++
++    /* in order: nothing is mapped until the last piece lands */
++    spu_context* c = (spu_context*)calloc(1, sizeof *c);
++    c->ls = c->ls_store;
++    for (uint32_t from = 0; from < IMG; from += PIECE) {
++        assert(find_slot(c, 905) < 0);
++        get_piece(c, img, lsa0, ea0, from, IMG - from < PIECE ? IMG - from : PIECE);
++    }
++    int k = find_slot(c, 905);
++    assert(k >= 0);
++    assert(c->resident_code[k].lsa == lsa0 + 0x10);
++    assert(c->resident_code[k].size == SPAN);
++    assert(c->resident_code[k].canon == 0x20090);
++    assert(c->resident_code[k].source_ea == ea0 + 0x10);
++    assert(!c->ovl_emb_pending[0].emb && !c->ovl_emb_pending[1].emb);
++
++    /* a piece with other bytes drops the candidate; a clean reload maps it */
++    spu_context* d = (spu_context*)calloc(1, sizeof *d);
++    d->ls = d->ls_store;
++    for (uint32_t from = 0; from < IMG; from += PIECE)
++        get_piece(d, bad, lsa0, ea0, from, IMG - from < PIECE ? IMG - from : PIECE);
++    assert(find_slot(d, 905) < 0);
++    assert(!d->ovl_emb_pending[0].emb && !d->ovl_emb_pending[1].emb);
++    for (uint32_t from = 0; from < IMG; from += PIECE)
++        get_piece(d, img, lsa0, ea0, from, IMG - from < PIECE ? IMG - from : PIECE);
++    assert(find_slot(d, 905) >= 0 && d->resident_code[find_slot(d, 905)].lsa == lsa0 + 0x10);
++
++    /* head last: the tail pieces are already in LS when the head arrives */
++    spu_context* e = (spu_context*)calloc(1, sizeof *e);
++    e->ls = e->ls_store;
++    get_piece(e, img, lsa0, ea0, 2 * PIECE, IMG - 2 * PIECE);
++    get_piece(e, img, lsa0, ea0, PIECE, PIECE);
++    assert(find_slot(e, 905) < 0);
++    get_piece(e, img, lsa0, ea0, 0, PIECE);
++    assert(find_slot(e, 905) >= 0);
++
++    /* only the head ever arrives: never mapped */
++    spu_context* f = (spu_context*)calloc(1, sizeof *f);
++    f->ls = f->ls_store;
++    get_piece(f, img, lsa0, ea0, 0, PIECE);
++    assert(find_slot(f, 905) < 0);
++    free(c); free(d); free(e); free(f);
++}
++
+ int main(void)
+ {
+     static uint8_t mod_a[0x420], mod_b[0x510], near_b[0x510];
+@@ -97,6 +171,8 @@ int main(void)
+     spu_overlay_note_get(ctx2, 0x14000000u, ls2, size);
+     for (unsigned k = 0; k < 4; k++) assert(ctx2->resident_code[k].image_id != 902);
+ 
++    test_streamed_module();
++
+     printf("test_spu_overlay_embedded: PASS\n");
+     return 0;
+ }
+-- 
+2.56.1
+
