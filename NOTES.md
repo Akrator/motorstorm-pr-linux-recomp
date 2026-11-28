@@ -335,3 +335,23 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   PPU code is supposed to fill that buffer with code (search the EBOOT for a 0x200-byte SPU code blob candidate; watch the
   buffer with `PPU_WWATCH` from process start and look for a copy routine or a file read that never happens; check FIOS/psarc
   reads near the MultiStream init for errors), (3) compare with the buffer at 0x13163F00 (also zero) and 0x13163500.
+
+### Session: why LS 0x19800 was empty → firmware MP3 plugin (MultiStream runs)
+- The task's parameter block 0x0140D600 points to a state block at **0x0140D380** (static) holding every heap address the
+  task uses: +0x00 0x1306AB80 (0x880 GET), **+0x1C 0x13163D00 (the 0x200 code-slot source)**, +0x3C 0x13163500,
+  +0x58 0x58000000 (the runtime's audio window = cellAudio output), +0x68/+0x6C 0x13164180/0x1316A180 (DSP-module region).
+- 0x13163D00 stays all-zero for 40 s (the ~98k update-thread writes are zeros). The call through LS 0x3BBB0 at 0x81EC is
+  unconditional in function 0x81A8 (a stage callback; the preceding block calls another slot via $r49 the same way).
+- **Root cause:** `[fs] open FAIL '/dev_flash/sys/external/flashMP3.pic'`. MultiStream loads the **firmware MP3 decoder
+  plugin** from dev_flash at run time. The runtime serves /dev_flash only when **`PS3_DEV_FLASH`** points at a real firmware
+  tree. Run with `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash` (the user's own FW 4.93 from RPCS3; never copy or commit it).
+- With it (boot 56): the file opens, no synthesised stop, and the call now lands in the loaded plugin at LS 0x20C20 (unlifted).
+  With `SPU_INTERP_UNLIFTED=1` as well (boot 57): **the MultiStream update thread no longer blocks** (0 BLOCKED on 0x0140F000,
+  was 24), the audio task keeps running (~8.2k signals, 77 waits in 90 s), and the log grows to 19.7k lines.
+- Also seen: the extracted `USRDIR/audio/` is empty, so opens of `audio/dspsettings/*.mng` and `audio/atvsmall_player.vsb`
+  fail. They may be served from ms2.psarc via FIOS or genuinely missing from the extraction; not investigated yet.
+- **Still:** Bink reads only the 256 KB header; no flip.
+- **Next:** (1) lift flashMP3.pic relocatably like the DSP modules (it's an SPU ELF; firmware-derived, so its lift goes to
+  `fw_private/`, never committed) so the interpreter isn't needed; (2) sample the main thread and the Bink threads again to find
+  the next wait; (3) check the missing audio/*.mng/.vsb files (7z extraction vs psarc).
+- **Run line now:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash SPU_INTERP_UNLIFTED=1 PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
