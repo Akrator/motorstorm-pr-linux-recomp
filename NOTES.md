@@ -572,34 +572,42 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   0x00010000) both come out blown out.
 - **Quantified**: the composite is largely independent of scene brightness. Binning scene (pass 022) against composite
   (pass 032) brightness: where the scene is dark, the composite is mid/bright in 50.7%/45.9% of samples; where the scene
-  is bright, 60.7% bright and 27.9% white. So an additive glow/haze layer dominates the frame rather than the scene.
-  The presented `frame.ppm` of the earlier run was 83% pure white, while the display-surface pass PPM is ~34-39% white
-  — the same order once the additive layers are included, so the present path is not inventing the white.
+  is bright, 60.7% bright and 27.9% white. This is consistent with several explanations, including post-processing;
+  it does not establish an additive layer or prove causality. No reference frame or verified pixel-to-pixel coordinate
+  correspondence was used. An earlier presented frame was 83% pure white, but it came from another run and cannot be
+  directly compared with the pass captures as proof about the present path.
 - **Shader dump** (`runs/race-shaders-ARoR2LEo`, `RSX_ENGINE_SHADER_DUMP`): the scene pipeline (pipe 49, fp 9e82d74a…,
   ctrl 0x04008400) ends in `_rsx_srgb_output(...)` on all three targets, and the decompiler's rule
-  (`rsx_fp_srgb_output_enabled`: nonzero SET_SHADER_PACKER 0x1FEC, half exports, non-float target) matches the
-  documented NV4097 behaviour, so sRGB encode is not obviously wrong. The washed-out look is consistent either with
-  double gamma or with an over-bright exposure/brightness constant, and the shader tail uses fp_constants[16..20] for
-  its final scaling — which is what `RSX_ENGINE_FP_CONST_DUMP` is meant to expose.
+  (`rsx_fp_srgb_output_enabled`: nonzero SET_SHADER_PACKER 0x1FEC, half exports, non-float target) is the toolkit's
+  current interpretation; it has not been independently verified against hardware. Double gamma and bad shader inputs
+  are hypotheses, not established causes. The shader tail uses fp_constants[16..20] for its final scaling.
 - Next: read `fp_constants.txt` from the const-dump run, compare the constants the scene/glow/composite pipelines
   receive against plausible exposure values, and check whether a slot the title never wrote holds stale data. Keep the
   sRGB path under suspicion as the alternative (double encode), but change it only with evidence. Preserve the
   user-supplied run artifacts locally.
 
 ### Race rendering: constant dump, and why shader/pass pairing needs one run
-- `runs/race-consts-MOfyuCMG` (`RSX_ENGINE_FP_CONST_DUMP`, 186 pipelines) dumps the **inline** fragment constants the
-  decompiled shaders use. `rsx_fp_collect_constants` reads them from the program ucode, so they are the program's own
-  baked constants, not a title-side upload (RSX has no separate fragment-constant file). Sampled values look plausible
-  rather than garbage: pass 004's pipeline has 21 constants with only #0..#2 set (-35.96, -83.53, -300, 0 / 1,0,0,0 /
-  1,0,0,0); the additive light pass (pass 009) has 59 declared and only #0..#3 non-zero; the scene resolve has a single
-  1/256 scale. No obviously broken exposure term, so the over-brightness is not explained by an uninitialised constant.
+- **CORRECTION: `runs/race-consts-MOfyuCMG/fp_constants.txt` is unreliable after slot 0.** The temporary diagnostic
+  used `g.fp_constants.values + k * 16u`, but `values` is an array of four-word rows; that advances by 16 rows per
+  slot and can read beyond the array. The previous statements that later slots were zero and that exposure constants
+  were sane are withdrawn. The production copy to the shader constant buffer is separate and was not changed by this
+  diagnostic bug. `rsx_fp_collect_constants` reads inline constants from the current ucode; game code may patch the
+  program, so a dump taken at pipeline creation does not establish the values for every later draw.
 - **Trap worth remembering:** pipeline numbers are assigned per process and are **not stable across runs**. In the
   const run pass 022 uses pipe 97 and pass 032 pipe 86; in the earlier shader run the same passes used different
   numbers, so pairing a `pipeN.ps.hlsl` from one run with `pipeN` from another run is invalid. Any shader↔pass
   conclusion has to come from a run that dumps passes **and** shaders together.
-- State of the diagnosis after these runs: the wash-out is in the scene/glow path, not the present path; the composite
-  is dominated by an additive layer that is largely independent of scene brightness; sRGB encode follows the documented
-  NV4097 rule; inline constants look sane. The strongest remaining lever is to subtract the additive layer
-  experimentally — `RSX_ENGINE_SKIP_FP=<fp hash>` drops one fragment program's draws, and the log prints each
-  pipeline's `fp` hash (`[rsx engine] pipeline <hash>: guest vp …, fp <hash>`) — first for the bloom/glow up-sample
-  programs, then for the final composite, comparing the presented frame after each.
+- The captured scene target is saturated and the final composite is also washed out. The relative contribution of the
+  scene, post-processing, sRGB handling and present path remains unproven. `RSX_ENGINE_SKIP_FP=<fp hash>` can disable
+  a program experimentally, but may affect multiple passes or reuse stale targets; interpret comparisons accordingly.
+- Recovered the captured pipeline-creation bytecode constants directly from the same-run `race-shaders-ARoR2LEo`
+  `.fp.bin` snapshots using the decompiler's halfword-swap/inline-slot scheme. For pipe 49, slots 5 and 20 contain
+  approximately `(4.5, 4.24, 3.95, 0)` and `(0.0625, 0, 0, 0)`. These replace the invalid diagnostic values, but
+  may differ from constants on later draws. Fixed the diagnostic to read `values[k]` using `memcpy`, with a synthetic
+  two-slot regression test (`test_color_feedback_engine.c`, 55 checks passed); the platform-neutral draw-engine
+  regression also passed and the port rebuilt.
+- **Blur isolation:** host run `runs/race-skipblur-9cPLBwhX` set `RSX_ENGINE_SKIP_FP=4bd595e83189f36e`, the hash of
+  a blur pipeline in the earlier same-run pass/shader capture. The matching program was created in this run (boot log
+  line 1786); the captured `frame.png` still shows a severely overexposed race. This is evidence that disabling that
+  hash alone does not restore the image, not proof that all bloom is irrelevant: the runs have different frame/camera
+  state and the skip can affect other uses of that shader. The cause is still unknown.
