@@ -1,0 +1,149 @@
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index d884d0e8..ae8a7578 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1469,6 +1469,17 @@ void spu_taskset_register(uint32_t ea)
+     }
+ }
+ 
++int spu_taskset_snapshot(uint32_t* out, int max)
++{
++    /* Registration only ever appends, so the first n entries are stable once
++     * the acquire load of the count has seen them. */
++    const int n = __atomic_load_n(&s_n_tasksets, __ATOMIC_ACQUIRE);
++    if (!out || max <= 0) return n;
++    const int k = n < max ? n : max;
++    for (int i = 0; i < k; i++) out[i] = s_tasksets[i];
++    return n;
++}
++
+ void spu_taskset_line_committed(uint32_t line)
+ {
+     /* A commit to a taskset's first line (its bitsets) may have created a
+diff --git a/runtime/spu/spu_workload.h b/runtime/spu/spu_workload.h
+index 69292e58..f4e80ea9 100644
+--- a/runtime/spu/spu_workload.h
++++ b/runtime/spu/spu_workload.h
+@@ -155,6 +155,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+ /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
+ unsigned spu_workload_count(void);
+ 
++/* Guest EAs of the tasksets registered with spu_taskset_register(), in
++ * registration order. Copies at most `max` of them into `out` and returns the
++ * total number registered (which may exceed `max`). out == NULL or max <= 0
++ * just returns the count. Lets a caller holding only a SPURS instance and a
++ * task id (for example a lifted firmware wake path) find the owning taskset. */
++int spu_taskset_snapshot(uint32_t* out, int max);
++void spu_taskset_register(uint32_t ea);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/spu/tests/test_spu_taskset_snapshot.c b/runtime/spu/tests/test_spu_taskset_snapshot.c
+new file mode 100644
+index 00000000..1d873cc5
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_taskset_snapshot.c
+@@ -0,0 +1,67 @@
++/* spu_taskset_snapshot(): the registered-taskset list, as a caller outside
++ * spu_workload.c sees it. Registration order is kept, duplicates are ignored,
++ * a short buffer gets a prefix plus the true count, and NULL/0 is a count. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include "spu_workload.h"
++
++/* The SPU channel layer is compiled in as test_spurs_taskset_bits_atomic.c
++ * does: spu_workload.c needs its symbols, and it has no separate object in the
++ * standalone link line. */
++#include "../spu_channels.c"
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++
++/* Stand-ins for the PPU-runtime and port symbols the linked SPU sources
++ * reference (same set as test_spurs_taskset_bits_atomic.c). None is used by
++ * the registry under test. */
++static uint8_t g_guest_mem[1u << 16];
++uint8_t* vm_base = g_guest_mem;
++uint32_t ppu_vm_size = 0;
++void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
++unsigned long long ps3_ms_now(void)                    { return 0; }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
++int      g_resv_store_active = 0;
++uint32_t g_barrier_sync_watch = 0;
++void (*g_spurs_kernel_hook)(uint32_t) = 0;
++uint32_t g_ydkj_spurs_ctx_ea = 0;
++uint32_t g_ydkj_real_spurs_ea = 0;
++uint32_t g_ydkj_real_taskset_ea = 0;
++uint32_t g_ydkj_real_taskid = 0;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
++void ydkj_wake_all_event_flags(void)                   { }
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void spu_thread_publish_ctx(uint32_t tid, void* ctx)   { (void)tid; (void)ctx; }
++uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskId,
++                                uint32_t spuNum, uint32_t dmaTagId)
++{
++    (void)ls; (void)taskset_ea; (void)taskId; (void)spuNum; (void)dmaTagId;
++    return 0;
++}
++
++int main(void)
++{
++    uint32_t out[4] = {0, 0, 0, 0};
++
++    assert(spu_taskset_snapshot(NULL, 0) == 0);
++    assert(spu_taskset_snapshot(out, 4) == 0);
++
++    spu_taskset_register(0x10493480u);
++    spu_taskset_register(0x20000000u);
++    spu_taskset_register(0x10493480u);   /* duplicate: ignored */
++    spu_taskset_register(0x30000080u);
++
++    assert(spu_taskset_snapshot(NULL, 0) == 3);
++    assert(spu_taskset_snapshot(out, 0) == 3);
++
++    assert(spu_taskset_snapshot(out, 4) == 3);
++    assert(out[0] == 0x10493480u && out[1] == 0x20000000u && out[2] == 0x30000080u);
++    assert(out[3] == 0);                 /* nothing written past the count */
++
++    uint32_t two[2] = {0, 0};
++    assert(spu_taskset_snapshot(two, 2) == 3);   /* true total, prefix copied */
++    assert(two[0] == 0x10493480u && two[1] == 0x20000000u);
++
++    printf("test_spu_taskset_snapshot: PASS\n");
++    return 0;
++}
+diff --git a/tools/test_spu_taskset_snapshot.py b/tools/test_spu_taskset_snapshot.py
+new file mode 100644
+index 00000000..6f575b70
+--- /dev/null
++++ b/tools/test_spu_taskset_snapshot.py
+@@ -0,0 +1,29 @@
++"""spu_taskset_snapshot(): enumerate registered SPURS tasksets from outside spu_workload.c."""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: SPU workload fixtures require POSIX pthreads')
++    raise SystemExit(0)
++root = Path(__file__).resolve().parents[1]
++spu = root / 'runtime/spu'
++common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
++          'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
++          'spurs_policy_blob_weak.c', 'spu_interp.c']
++with tempfile.TemporaryDirectory(prefix='spu-taskset-snapshot-') as tmp:
++    binary = Path(tmp) / 'test_spu_taskset_snapshot'
++    command = [os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++               '-I' + str(root / 'include'), '-I' + str(spu),
++               '-I' + str(root / 'runtime/platform'),
++               str(spu / 'tests' / 'test_spu_taskset_snapshot.c'),
++               str(root / 'libs/spurs/spurs_taskset.c')]
++    command += [str(spu / c) for c in common]
++    command += [str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm']
++    subprocess.run(command + ['-o', str(binary)], check=True)
++    result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
++    print(result.stdout.strip())
++    if result.returncode:
++        print(result.stderr[-2500:])
++        raise SystemExit('test_spu_taskset_snapshot: FAIL')

@@ -188,6 +188,8 @@ set(LIBSRE_LLE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../fw_private/libsre" CACHE PATH
     "Directory with lifted/ppu_recomp.c and out/libsre_image.bin from tools/lift_prx.py")
 if(EXISTS "${LIBSRE_LLE_DIR}/lifted/ppu_recomp.c")
     target_sources(${PROJECT_NAME} PRIVATE libsre_lle.cpp "${LIBSRE_LLE_DIR}/lifted/ppu_recomp.c")
+    set_source_files_properties(libsre_lle.cpp PROPERTIES INCLUDE_DIRECTORIES
+        "${PS3RECOMP_DIR}/runtime/spu;${PS3RECOMP_DIR}/libs/spurs")
     set_source_files_properties(libsre_lle.cpp PROPERTIES COMPILE_DEFINITIONS
         "LIBSRE_IMAGE_DEFAULT=\"${LIBSRE_LLE_DIR}/out/libsre_image.bin\"")
     # The single-file lift is C++ despite its .c name (extern "C", templates).

@@ -126,3 +126,36 @@ opens `/dev_bdvd/PS3_GAME/USRDIR/ms2.psarc`. Problems seen:
 - Its notes confirm our path in order: PM not lifted → WAIT_SIGNAL because of the missing LFQueue PushBody producer
   (`docs/RESEARCH.md`, "direction-3 LFQueue") → audio: `cellAudioOutGetDeviceInfo` writes modes at +6+4k but the game
   reads +8+8k (`docs/UPSTREAM_INTEGRATION.md` ~l.1077). Their fork also carries local fixes for FIOS, Bink and cellFont.
+
+### Fix 2: SPURS LFQueue producer via libsre LLE + wake bridge (`port/libsre_lle.cpp`)
+- `libsre.sprx` from the user's own RPCS3 FW 4.93 install, decrypted with `rpcs3 --decrypt` into `work/fw_private/`
+  (gitignored, never published). Relocated with `lift_prx.py --base 0x02000000` (TOC 0x02039AB0). Lifted with
+  `ppu_lifter.py --raw --toc 0x02039AB0 --hle-stubs out/libsre_hle_stubs.json --symbol-prefix libsre_ --single-file`
+  (440 functions; its 32 imports become HLE calls). The single-file output is C++ despite the `.c` name.
+- At boot (`ps3_load_prx_modules`, before `ppu_hle_init`, and the first NID registration wins): the image is loaded at
+  0x02000000, all 440 functions are registered, and NIDs `_cellSpursLFQueueInitialize` (0x011EE38B → 0x02017134) and
+  `_cellSpursLFQueuePushBody` (0x8A85674D → 0x020171B8) are bound with r2 switched to libsre's TOC.
+  Attach/DetachLv2EventQueue stay HLE: the firmware versions use syscalls 182/191/192 on the real SPURS SPU thread group.
+- Firmware Initialize builds the queue correctly (dir 3 = ANY2ANY at +0x24, buffer|1, slot words FFFF, eaSignal = owner).
+- **Why the push failed:** PushBody → ANY2ANY completion (0x020035C8) → waiter-signal helper (0x0200439C) → wake callback
+  0x020127CC (called indirectly; descriptor 0x0203163C) with (owner = SPURS|1, waiter = (wid<<8)|task). The callback looks up
+  the taskset by workload id in the SPURS instance (0x020125D8) and gets INVAL → PushBody returns 0x80410914.
+- **Root cause (toolkit):** `libs/spurs/cellSpurs.c` creates every HLE taskset with `/*wid*/0` and never enters it in the
+  SPURS workload table, so the consumer records wid 0 (= the Wws_Job workload) and the firmware lookup fails.
+  The proper fix belongs in ps3recomp (give tasksets real wids plus workload-table entries). Not done yet.
+- **Bridge (port):** the address 0x020127CC is re-registered with `lfqueue_wake_callback`. It runs the firmware first, and only
+  on INVAL for a SPURS-owned waiter resolves the taskset through the runtime (same SPURS at +0x60; task WAITING bit, else
+  ENABLED bit) and calls `spu_taskset_signal_task`.
+  Observed: the runtime's native WAIT_SIGNAL doesn't publish the guest WAITING bit (waiting=0, enabled=ready=task bit).
+- **Toolkit change:** `spu_taskset_snapshot()` in `runtime/spu/spu_workload.{c,h}`, an accessor for the registered-taskset list,
+  plus `tools/test_spu_taskset_snapshot.py` (PASS). Patch: `patches/ps3recomp-0002-spu-taskset-snapshot.patch`.
+- Diagnostics: `LIBSRE_LLE_DUMPQ=1` (128-byte queue line around each call), `LIBSRE_LLE_TRACE=1`, `LIBSRE_LLE=0` (off).
+
+### Boot 10 (`runs/boot10.log`): queue fixed
+- 13 PushBody calls → CELL_OK; 8 wakes delivered; the edgezlib task cycles through WAIT_SIGNAL (it consumes work).
+- New threads: AsyncRenderThread, Multistream PPU Update, avStream Process/MP3/FileRead, hkSpuUtil Helper (Havok),
+  FpPadThread, Monitor Network, UpInterface, VoiceChat, Rumble. Fonts kab_plain.ttf and framdcn.ttf loaded.
+- **No flip yet** (only SetFlipMode/SetVBlankHandler). Busy loops: event_queue_receive (q=17, Rumble thread), cellNetCtl
+  GetState offline polling. Next: find what the render path waits on before the first flip.
+- The game ignores SIGINT once it's this far; stop it with SIGTERM/SIGKILL.
+- Still open: the audio-mode layout (cellAudioOutGetDeviceInfo), titleId placeholder BLES00000.
