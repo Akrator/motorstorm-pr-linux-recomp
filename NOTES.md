@@ -287,3 +287,17 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   `titleId='BCES00129'`. Cache/save paths move to BCES00129. GetParamInt now returns real values
   (PARENTAL_LEVEL 7, RESOLUTION 55, SOUND_FORMAT 791).
 - Toolkit `motorstorm-local` = patches 0001-0008; suite 194/194.
+
+### Session: LS 0x19800 investigated
+- The only load into LS 0x19800 is one 0x200-byte GET from heap 0x13163D00 (the address is the same every run) at task start; the
+  task runs once (no restart) and halts much later on a zero word there.
+- `PPU_WWATCH=0x13163D00 PPU_WWATCH_LEN=0x200 PPU_WWATCH_MAX=100000`: that buffer is **live audio data**, not code:
+  zeroed by the main thread (guest fn 0x00701250, lr 0x005D9678), flag bytes = 1 from fn 0x0071C6D0, then ~98k writes from the
+  Multistream PPU Update Thread (tid 15, fn 0x00701250, lr 0x0071856C). Loading it into LS as data is normal.
+- **So the bug is a bad branch target:** the task jumps into a data buffer. Prime suspects, both introduced this session:
+  (a) the relocatable DSP-module path: `reloc_delta` applied to pc-derived addresses / returns across lifted↔relocated
+  code; (b) the interpreter fallback (`SPU_INTERP_UNLIFTED=1`) for missed entries (e.g. multi_compressor_TD +0xBF0 at LS
+  0x36E70), whose return path rejoins lifted code ("drain-resume return_pc=0x044E0 at lifted entry 0x36F38").
+  Next: capture the branch that reaches 0x19800 (the SPU pc history / lr at the halt: the runtime prints "last dispatched PCs" for
+  unlifted branches; add the same for synthesised stops if needed) and check whether it comes from relocated or interpreted code.
+  Helper A (complete PIC entries, removes the interpreter from this path) and Helper B (guest WAITING bit) are running.
