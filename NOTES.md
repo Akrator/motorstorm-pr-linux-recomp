@@ -435,3 +435,19 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   sub-object?), and the main loop between loc_00534720 and loc_00534FB8 for what it does while `[0x106B2650+0x2C]` is NULL;
   (2) identify what kind of entry belongs in +0x2C (an object with a byte flag at +0x91 and a status compared with 0xB), e.g.
   find code that reads `+0x91` and compares a field with 0xB elsewhere, to learn the class and its creator.
+
+### Loop round 3: CORRECTION, the main loop is not stuck on a NULL slot
+- A counting breakpoint at the start of loc_00534720 (ppu_recomp_005.cpp:350013, the block that dereferences the slot) shows
+  **r25 = 0x106B265C and [r25] = 0x106B26A0 (valid), 326,136 passes in 60 s**. The r25 = 0x106B267C used in rounds 1–2 came
+  from samples at *other* lines of this 2,400-line function, where r25 holds something else (it is reassigned several times:
+  `r19+0xC`, `[r28]`, `[r19]`, `r10+4`, …). **So "the main loop waits for 0x106B2650+0x2C / 0x106B267C to be set" was wrong:**
+  that field is simply unused in this phase. The candidate-setter and hardware-watch results stand as facts but no longer
+  matter.
+- Lesson: only trust a register value for the program point where it was sampled. Use line-level breakpoints like this one.
+- **What is true:** the main loop is a busy state machine (~5,400 passes/s through this block, with the system-time poll and
+  func_00757768 in between) running on the object at 0x106B26A0 (fields +0x17C..+0x194 used: +0x194 vtable-like, +0x180/+0x184
+  a pointer range iterated in 4-byte steps, each entry's object checked at +0x18).
+- **Next (round 4):** find which state it is in and what its exit condition is. Break at the loop's back-edges / exits and the
+  branch at the end of the iterated range (loc_0053479C → 0x535088 exit), and log the values that decide them (the entries'
+  +0x18 words, the +0x17C list, the byte flags). Find which subsystem's state those values come from (loading, Bink, rendering)
+  and why they never change.
