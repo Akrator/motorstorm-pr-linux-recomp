@@ -198,3 +198,16 @@ opens `/dev_bdvd/PS3_GAME/USRDIR/ms2.psarc`. Problems seen:
   SPURS taskset (0x0135D080, the video's) runs. **Still no flip.**
 - Wake bridge refinement: with two tasksets having task 0 enabled, the wake is matched to the taskset whose task got
   the pushed queue as an argument (thread-local queue from the PushBody wrapper). All 8 wakes go to edgezlib.
+
+### State after the cellFont fix (boot 30/31): where to continue
+- **Main thread** now cycles through `func_005346A8` (via an indirect call from 00018518 < 00780170 < 00082358) and
+  `func_00435EB0`, which polls `sys_time_get_system_time`. The positions vary between samples, so it's a running
+  loop, most likely waiting on the intro video / a loading state.
+- **Threads 50/51 are blocked in `sys_mutex_lock`** (guest 00C71238 and 00C6AA78). They appear with the Bink IO/Audio
+  threads. Prime suspect for the next blocker: a mutex whose owner never unlocks, or an HLE/LV2 mutex semantics gap
+  (recursive/attr), or a Bink SPU job (taskset 0x0135D080, binkspu.elf) that never completes.
+- Still open and possibly relevant to the video: the audio-mode bug (`CAN'T FIND A SUPPORTED AUDIO RESOLUTION`, so
+  no `cellAudioOutConfigure`). Bink Audio may wait on audio output that was never configured.
+- Next steps, in order: (1) find the owner of the two mutexes (runtime mutex logs / the guest call chain of 50/51) and
+  what the main loop at 005346A8 polls for; (2) check that the Bink SPU taskset makes progress (`spu_workload` logs for
+  taskset 0x0135D080); (3) fix the cellAudioOutGetDeviceInfo layout so audio gets configured.
