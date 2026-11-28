@@ -199,6 +199,7 @@ else()
     message(STATUS "libsre LLE:      not found in ${LIBSRE_LLE_DIR} (LFQueue stays HLE)")
     target_sources(${PROJECT_NAME} PRIVATE libsre_lle_absent.cpp)
 endif()
+
 # The PM registration needs the SPU headers like the other SPU TUs.
 set_source_files_properties(wws_pm_register.c PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu")
@@ -346,3 +347,9 @@ if(APPLE)
         "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework IOSurface")
     install(TARGETS ${PROJECT_NAME}_window RUNTIME DESTINATION bin)
 endif()
+
+# Debug aid (must stay after the RECOMP_SOURCES option block above): PORT_DEBUG_TUS=<file;...> adds -g to selected lifted TUs only.
+set(PORT_DEBUG_TUS "" CACHE STRING "Lifted source files (relative to RECOMP_DIR) to compile with -g")
+foreach(tu IN LISTS PORT_DEBUG_TUS)
+    set_property(SOURCE "${RECOMP_DIR}/${tu}" APPEND PROPERTY COMPILE_OPTIONS "-g")
+endforeach()

@@ -20,7 +20,6 @@ See [NOTES.md](NOTES.md) for the full log of what was done and why.
 | `tools/` | Analysis helpers (HLE import coverage, SPU image / job-module inventory) |
 | `patches/` | Fixes to ps3recomp, kept as patches against upstream |
 | `NOTES.md` | Working notes, phase by phase |
-| `RECOMP_PROMPT.md` | The task description the port follows |
 
 ## Building (outline)
 Generated inputs live next to this repo (ignored): `game/EBOOT.ELF`, `disc/`, `port/recompiled/`,
