@@ -611,3 +611,8 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   line 1786); the captured `frame.png` still shows a severely overexposed race. This is evidence that disabling that
   hash alone does not restore the image, not proof that all bloom is irrelevant: the runs have different frame/camera
   state and the skip can affect other uses of that shader. The cause is still unknown.
+- **sRGB output isolation:** added the local opt-in diagnostic `RSX_ENGINE_NO_SRGB_OUTPUT=1`, which bypasses shader
+  output conversion without changing the default path. `test_rsx_framebuffer_srgb.c` confirms the override selects the
+  unconverted pipeline and removing it restores the converted pipeline; the synthetic test and port rebuild passed.
+  Host run `runs/race-no-srgb-sl8jeDOI/frame.png` remains severely white. This does not prove sRGB never contributes:
+  the captures differ in frame/scene state and the diagnostic changes every eligible shader, not just one pass.
