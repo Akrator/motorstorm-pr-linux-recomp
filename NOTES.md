@@ -451,3 +451,16 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   branch at the end of the iterated range (loc_0053479C → 0x535088 exit), and log the values that decide them (the entries'
   +0x18 words, the +0x17C list, the byte flags). Find which subsystem's state those values come from (loading, Bink, rendering)
   and why they never change.
+
+### Loop round 4: FIRST FRAME CONFIRMED (milestone)
+- `GCM_CTXDBG=1 GCM_FLIPCOUNT=1 FLIP_DBG=1 GCM_DRAINDBG=1`: the game issues GCM commands, the runtime drains the FIFO
+  (~300 completed drains), **20 SetFlipCommand calls and 776 presented flips in 60 s**. Earlier boots only *looked* flip-less
+  because flips are logged only with these switches.
+- `PS3RECOMP_VK_DUMP=<dir>/frame.ppm PS3RECOMP_VK_DUMP_EVERY=60`: the last presented frame (1280x720) is a **fully decoded
+  intro-video frame** (coastal cliffs and jungle with ships at sea; 5,177 distinct colours in a sample). The Bink intro plays.
+  Image kept locally only: `work/runs/frames_boot67/frame.{ppm,png}` (game-derived, never commit).
+- Consequences: "Bink reads only the header" was a measurement artefact (the video data reaches the decoder via a path the
+  `[fs] read fd=` count didn't cover), and the main loop at func_005346A8 is the normal running frame loop, not a stall.
+- **Run line:** `PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash PS3_VFS_ROOT=$PWD/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 port/build/MyGameRecomp $PWD/game/EBOOT.ELF`
+- Loop stopped here per its protocol (first frame presented); the user decides the next milestone (e.g. intro → menu,
+  input, audio output, performance).
