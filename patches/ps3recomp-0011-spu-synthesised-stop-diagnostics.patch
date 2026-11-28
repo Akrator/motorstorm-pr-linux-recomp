@@ -1,0 +1,57 @@
+From 40e35db24fb711a42fd8ccded372aa4603556717 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:40:41 +0100
+Subject: [PATCH] SPU: report pc history, lr and resident spans on a
+ synthesised stop
+
+A stop synthesised from a zero word is usually a branch into data; print
+the same origin information the unlifted-branch report gives.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/spu/spu_channels.c | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 7553c7bc..bb07e98d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2979,9 +2979,34 @@ void spu_indirect_branch(spu_context* ctx)
+             if ((w >> 21) == 0u) {                 /* stop / stopd */
+                 ctx->stop_code = w & 0x3FFFu;
+                 static int _n = 0;
+-                if (PS3_LOG_FIRST(_n, 8))
++                if (PS3_LOG_FIRST(_n, 8)) {
+                     fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
+                             ctx->image_id, ctx->stop_code, p0);
++                    /* Where did the branch come from? A stop synthesised from a
++                     * zero word is usually a branch into data, not a real stop:
++                     * the same pc history, link register and code words the
++                     * unlifted-branch report prints, plus the relocatable spans. */
++                    fprintf(stderr, "      lr=0x%05X  last dispatched PCs (oldest first):",
++                            ctx->gpr[0]._u32[0] & SPU_LS_MASK);
++                    for (unsigned q = 0; q < 8; q++) {
++                        unsigned idx = (g_spu_pch_n + q) & 7u;
++                        if (g_spu_pch_n > q || g_spu_pch[idx]) fprintf(stderr, " 0x%05X", g_spu_pch[idx]);
++                    }
++                    fprintf(stderr, "\n      reloc_delta=%d resident:", (int)ctx->reloc_delta);
++                    for (unsigned s = 0; s < 4; ++s)
++                        if (ctx->resident_code[s].image_id)
++                            fprintf(stderr, " [img %d LS 0x%05X+0x%X canon 0x%05X]",
++                                    ctx->resident_code[s].image_id, ctx->resident_code[s].lsa,
++                                    ctx->resident_code[s].size, ctx->resident_code[s].canon);
++                    fprintf(stderr, "\n");
++                    uint32_t a = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++                    if (a >= 8) a -= 8;   /* the call that set lr sits just before it */
++                    fprintf(stderr, "      LS[0x%05X]:", a);
++                    for (uint32_t o = 0; o < 32 && a + o + 3 < SPU_LS_SIZE; o += 4)
++                        fprintf(stderr, " %02X%02X%02X%02X", ctx->ls[a+o], ctx->ls[a+o+1],
++                                ctx->ls[a+o+2], ctx->ls[a+o+3]);
++                    fprintf(stderr, "\n");
++                }
+                 spu_halt(ctx);
+                 return;
+             }
+-- 
+2.56.1
+

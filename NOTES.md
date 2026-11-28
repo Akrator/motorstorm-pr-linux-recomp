@@ -318,3 +318,20 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   targets 0x19800. Candidates: a pc-relative pointer computed by relocated module code with a wrong `reloc_delta`, an indirect
   call through a slot loaded from data, or a stale return. Approach: add the "last dispatched PCs" + lr dump to the
   synthesised-stop path (as the unlifted-branch path has), or trace `SPU_DMATRACE` + branch history for img 283218738.
+
+### Session: origin of the jump to LS 0x19800
+- Toolkit patch 0011 (diagnostic): a synthesised stop now prints lr, the pc history, reloc_delta and the resident spans.
+- Boot 52: `lr=0x081F0`, so the call site is 0x081EC = `bisl $r0, $r61` (indirect call) in the MultiStream task's own code
+  (msngSPURS_MP3, lifted function 0x81A8). `$r61` is loaded from **LS 0x3BBB0** (`spu_ls_read128(ctx, 0x3BBB0)`).
+- `SPU_LS_WATCH=0x3BBB0`: exactly **one** write, by the task itself at pc 0x07784 (lr 0x07E9C): `00019800` x4.
+  So **the task deliberately uses LS 0x19800 as a code slot**: it GETs 0x200 bytes from heap 0x13163D00 into 0x19800 and
+  later calls it. Not a relocation bug (the reloc_delta seen at the stop is just left over from the last filter call).
+- **The real gap:** when the task fetches it, the heap buffer holds only zeros. It was expected to contain a small SPU code
+  piece. Later the same region is written ~98k times by the Multistream PPU Update Thread (lr 0x0071856C), so either the
+  PPU never copied the code there (a load step that failed silently: file/psarc read, an HLE call returning OK without doing
+  anything, a missing PRX/resource) or the task got a wrong source EA.
+- **Next:** (1) find where the task gets the EA 0x13163D00 (its args/descriptor at task creation: CreateTask arg
+  `00000000 0140D600 00000000 0140F000`; the LS words at 0x35880/0x35900/0x39780 from the first GETs), (2) find which
+  PPU code is supposed to fill that buffer with code (search the EBOOT for a 0x200-byte SPU code blob candidate; watch the
+  buffer with `PPU_WWATCH` from process start and look for a copy routine or a file read that never happens; check FIOS/psarc
+  reads near the MultiStream init for errors), (3) compare with the buffer at 0x13163F00 (also zero) and 0x13163500.
