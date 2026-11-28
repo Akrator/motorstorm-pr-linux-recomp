@@ -244,3 +244,18 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
 2. Check why Bink reads the .bik only once (Bink IO thread: blocked on what?), possibly downstream of 1.
 3. Optional: make the firmware wid lookup succeed (fill wklInfo.addr with a plausible taskset PM EA and check what
    0x020125D8 tests), then retire the bridge.
+
+### Session: MultiStream blocker found (not yet fixed)
+- Flag 0x0140F000 (static .bss address, the same every run) = SPU→PPU "done" flag of taskset 0x0140D680 (SPURS 0x10EFA300, wid 4).
+  Handshake: the PPU `_SendSignal(taskset, 0)`; the SPU task (msngSPURS_MP3, entry EA 0xF83A00, image id 283218738) works,
+  then sets 0x0140F000. The PPU→SPU flag 0x01413100 also exists.
+- **Root cause:** the SPU task dies: `[spu] img=283218738 branched into unlifted LS 0x38790 (lr=0x03CF8) -- ending the job`.
+  The audio engine DMAs a position-independent DSP module (mstream_dsp_*.pic; six of them share the entry prologue at
+  0x90) into its LS at 0x38700 and calls it. Our lifts of those modules sit at their ELF base, so nothing exists at 0x38790.
+- **Fix plan:** lift each mstream_dsp_*.pic with `spu_lifter.py --reloc` at a canonical non-zero base and register it with
+  `spu_overlay_register_region_reloc(content_ea, span, canon, image_id)` (runtime/spu/spu_channels.c). content_ea must
+  equal the task's MFC GET source; confirm it with `SPU_DMATRACE=<image id>` (it takes an IMAGE ID, e.g. 283218738,
+  not 1). Likely the module's code segment inside the EBOOT image (0x10000 + file offset of the segment).
+- Helpers C (firmware wid lookup) and D (PARAM.SFO title ID) were launched in worktrees `ps3recomp-wid-lookup` and
+  `ps3recomp-titleid`. Check their branches (fix/firmware-wid-lookup, fix/param-sfo-titleid) and the patches in the scratchpad
+  (helperC/, helperD/). Review, cherry-pick onto motorstorm-local, run the suite, export as patches 0006/0007.
