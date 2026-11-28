@@ -509,3 +509,29 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
 - Toolkit patch `patches/ps3recomp-0013-vulkan-surface-formats.patch` contains the verified window fix and synthetic
   regression test, and applies against `ps3recomp` at `b477e8bd`. Font trace diagnostics remain local and are not part of
   that patch. The missing menu text and washed-out race frame remain to be investigated.
+- The user confirmed Y skips the intro. A local real-TTF rasterizer fixture produced 84 nonzero pixels for 'A'. In host
+  run `runs/font-host-KFCmxUDH/boot.log`, all first 40 traced render calls had a null surface buffer and wrote no pixels,
+  while metrics were nonzero for most characters.
+
+### MISSING MENU TEXT: root cause and fix (cellFont NULL surface buffer)
+- Bounded `PS3_FONT_RENDER_TRACE` instrumentation in `libs/font/cellFont.c` (temporary, not part of any patch) showed
+  that in host run `runs/font-menu-fVbrkkAl/boot.log` **all 166** `cellFontRenderCharGlyphImage` calls reached the menu
+  with `buffer=null`, so no glyph pixels were ever produced.
+- Cause, from the lifted call site `port/recompiled/ppu_recomp_006.cpp:112912–113049` (same pattern at 113742–113879):
+  the title calls `cellFontRenderSurfaceInit(surf, r4 = 0, pitch, 1, w, h)` with a **NULL buffer**, then calls
+  `cellFontRenderCharGlyphImage` and copies the glyph rows out of `CellFontImageTransInfo.Image` (`[sp+0x84]`) into its
+  own glyph atlas via `func_00756518` (memcpy), using `imageWidthByte`/`imageWidth`/`imageHeight` from `[sp+0x88/8C/90]`.
+  The HLE only rasterised when `surface->buffer != NULL` and otherwise stored `Image = 0`, so every row memcpy read
+  guest address 0 and the atlas stayed blank — consistent with the icons and layout drawing while all text was absent.
+- Fix (`patches/ps3recomp-0014-cellfont-null-surface-glyphs.patch`): when the caller's surface has no buffer, rasterise
+  the glyph into a zeroed scratch block in the HLE heap window (`FONT_SCRATCH_EA = FONT_LIBRARY_EA - 256 KB`, below the
+  font-library word) and return it as `Image`/`Surface` with a tight `imageWidthByte = width * pixelSizeByte`. The
+  in-buffer blit path and the no-rasteriser fallback are unchanged; an oversized bitmap still falls back rather than
+  overflowing. Size arithmetic is 64-bit and bounded by `FONT_SCRATCH_SIZE`.
+- Test: `libs/font/tests/test_font_hle_args.c` gained a NULL-surface case driven by an embedded 344-byte synthetic
+  TrueType font (no game or system font data): `Image`/`Surface` must be the scratch EA, the pitch must equal the bitmap
+  width, and the rasterised glyph must contain nonzero pixels. `python3 tools/test_font_hle_args.py` passes.
+- Verified on the host GPU in `runs/font-fixed-V0MQT2uS`: the user reports menu text is present and navigation works;
+  `observation.png` shows the controls screen with fully legible German labels ("Bewegungssensor", "Bremsen/rückwärts",
+  "Nach rechts/links lenken", "Kamera Ändern", "Hupe/Spott", "LADEVORGANG"). The user notes the text looks slightly washed
+  out, possibly a resolution scaling artefact — not investigated.

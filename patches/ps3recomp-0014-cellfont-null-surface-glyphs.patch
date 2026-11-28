@@ -1,0 +1,206 @@
+diff --git a/libs/font/cellFont.c b/libs/font/cellFont.c
+index 63d4eea0..4dbdb9be 100644
+--- a/libs/font/cellFont.c
++++ b/libs/font/cellFont.c
+@@ -577,6 +577,13 @@ s32 cellFontGetRenderCharGlyphMetricsVertical(CellFont* font, u32 code,
+     return CELL_OK;
+ }
+ 
++/* Scratch buffer in the HLE heap window (below FONT_LIBRARY_EA) for titles
++ * that pass a NULL surface buffer to cellFontRenderCharGlyphImage and copy the
++ * rasterised glyph rows out of transInfo->Image themselves. */
++#define FONT_LIBRARY_EA     (VM_HLE_HEAP_BASE + VM_HLE_HEAP_SIZE - 0x100u)
++#define FONT_SCRATCH_SIZE   (256u * 1024u)
++#define FONT_SCRATCH_EA     (FONT_LIBRARY_EA - FONT_SCRATCH_SIZE)
++
+ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+                                   CellFontRenderSurface* surface,
+                                   float x, float y,
+@@ -597,7 +604,7 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+     font_surface_load(&hs, surface);
+ 
+ #if FONT_HAS_STB
+-    if (slot->stb_valid && hs.buffer) {
++    if (slot->stb_valid) {
+         float scale = font_get_stb_scale(slot);
+         int glyph = stbtt_FindGlyphIndex(&slot->stb_info, (int)code);
+         if (glyph == 0) goto done;
+@@ -607,33 +614,60 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+                                            glyph, &bw, &bh, &bx, &by);
+         if (!bitmap) goto done;
+ 
+-        /* Blit glyph bitmap to surface */
+-        int dx = (int)(x + hm.h_bearing_x);
+-        int dy = (int)(y - hm.h_bearing_y);
+-
+-        for (int row = 0; row < bh; row++) {
+-            int sy = dy + row;
+-            if (sy < 0 || sy >= hs.height) continue;
+-            for (int col = 0; col < bw; col++) {
+-                int sx = dx + col;
+-                if (sx < 0 || sx >= hs.width) continue;
+-                u8 alpha = bitmap[row * bw + col];
+-                if (alpha > 0) {
+-                    int offset = sy * hs.widthByte + sx * hs.pixelSizeByte;
+-                    /* Alpha-blend (simple overwrite for alpha-only surface) */
+-                    hs.buffer[offset] = alpha;
++        /* Blit glyph bitmap to the caller's surface, or to the HLE scratch
++         * buffer when the title initialised the surface with buffer == NULL
++         * and intends to read the glyph directly from transInfo->Image. */
++        if (hs.buffer) {
++            int dx = (int)(x + hm.h_bearing_x);
++            int dy = (int)(y - hm.h_bearing_y);
++
++            for (int row = 0; row < bh; row++) {
++                int sy = dy + row;
++                if (sy < 0 || sy >= hs.height) continue;
++                for (int col = 0; col < bw; col++) {
++                    int sx = dx + col;
++                    if (sx < 0 || sx >= hs.width) continue;
++                    u8 alpha = bitmap[row * bw + col];
++                    if (alpha > 0) {
++                        int offset = sy * hs.widthByte + sx * hs.pixelSizeByte;
++                        /* Alpha-blend (simple overwrite for alpha-only surface) */
++                        hs.buffer[offset] = alpha;
++                    }
+                 }
+             }
+-        }
+ 
+-        stbtt_FreeBitmap(bitmap, NULL);
++            stbtt_FreeBitmap(bitmap, NULL);
+ 
+-        /* Fill image output if requested */
+-        if (image)
+-            font_image_store(image, vm_read32(FONT_EA(surface) + SURF_O_BUFFER), hs.widthByte,
+-                             hs.pixelSizeByte, dx, dy, bw, bh);
++            /* Fill image output if requested */
++            if (image)
++                font_image_store(image, vm_read32(FONT_EA(surface) + SURF_O_BUFFER), hs.widthByte,
++                                 hs.pixelSizeByte, dx, dy, bw, bh);
+ 
+-        return CELL_OK;
++            return CELL_OK;
++        }
++
++        if (bw > 0 && bh > 0) {
++            s32 px = hs.pixelSizeByte > 0 ? hs.pixelSizeByte : 1;
++            u64 row_bytes = (u64)(u32)bw * (u64)(u32)px;
++            u64 total_bytes = row_bytes * (u64)(u32)bh;
++            if (total_bytes <= FONT_SCRATCH_SIZE) {
++                u8* dst = vm_base + FONT_SCRATCH_EA;
++                memset(dst, 0, (size_t)total_bytes);
++                for (int row = 0; row < bh; row++) {
++                    for (int col = 0; col < bw; col++) {
++                        dst[(size_t)row * (size_t)row_bytes + (size_t)col * (size_t)px] =
++                            bitmap[row * bw + col];
++                    }
++                }
++                stbtt_FreeBitmap(bitmap, NULL);
++                if (image)
++                    font_image_store(image, FONT_SCRATCH_EA, (s32)row_bytes, px, 0, 0, bw, bh);
++                return CELL_OK;
++            }
++        }
++
++        stbtt_FreeBitmap(bitmap, NULL);
++        goto done;
+     }
+ #endif
+ 
+@@ -667,8 +701,6 @@ s32 cellFontSetupRenderScalePixel(CellFont* font, float w, float h)
+  * non-zero guest address: a zeroed 256-byte block at the top of the HLE heap
+  * window (the sysPrxForUser heap allocates upward from the window's base, so
+  * the two meet only if those 128 MB are exhausted). */
+-#define FONT_LIBRARY_EA (VM_HLE_HEAP_BASE + VM_HLE_HEAP_SIZE - 0x100u)
+-
+ static u32 font_library_ea(void)
+ {
+     static int zeroed = 0;
+diff --git a/libs/font/tests/test_font_hle_args.c b/libs/font/tests/test_font_hle_args.c
+index 171231bc..997994cb 100644
+--- a/libs/font/tests/test_font_hle_args.c
++++ b/libs/font/tests/test_font_hle_args.c
+@@ -149,6 +149,82 @@ int main(void)
+     }
+     assert(vm_read32(0x48) == 0);   /* nothing written through the junk slots */
+ 
++    /* NULL surface buffer with a real (synthetic) TTF: titles like MotorStorm
++     * call cellFontRenderSurfaceInit(surf, NULL, ...) and copy glyph rows out
++     * of transInfo->Image. The HLE must rasterise into FONT_SCRATCH_EA instead
++     * of returning Image = 0. */
++    {
++        /* Minimal valid TrueType font: glyph 0 = empty .notdef, glyph 1 = 'A'
++         * (600x600 square in a 1000-upem grid, cmap format 4 mapping U+0041 -> 1). */
++        static const uint8_t synth_ttf[] = {
++            /* sfnt header (12 bytes): 7 tables */
++            0x00,0x01,0x00,0x00, 0x00,0x07, 0x00,0x40, 0x00,0x02, 0x00,0x30,
++            /* table directory (7 * 16 = 112 bytes, offsets start at 124 = 0x7C) */
++            'c','m','a','p', 0,0,0,0, 0x00,0x00,0x00,0x7C, 0x00,0x00,0x00,0x2C,
++            'g','l','y','f', 0,0,0,0, 0x00,0x00,0x00,0xA8, 0x00,0x00,0x00,0x24,
++            'h','e','a','d', 0,0,0,0, 0x00,0x00,0x00,0xCC, 0x00,0x00,0x00,0x36,
++            'h','h','e','a', 0,0,0,0, 0x00,0x00,0x01,0x04, 0x00,0x00,0x00,0x24,
++            'h','m','t','x', 0,0,0,0, 0x00,0x00,0x01,0x28, 0x00,0x00,0x00,0x08,
++            'l','o','c','a', 0,0,0,0, 0x00,0x00,0x01,0x30, 0x00,0x00,0x00,0x06,
++            'm','a','x','p', 0,0,0,0, 0x00,0x00,0x01,0x38, 0x00,0x00,0x00,0x20,
++            /* cmap @ 0x7C (44 bytes) */
++            0x00,0x00, 0x00,0x01, 0x00,0x03, 0x00,0x01, 0x00,0x00,0x00,0x0C,
++            0x00,0x04, 0x00,0x20, 0x00,0x00, 0x00,0x04, 0x00,0x04, 0x00,0x01, 0x00,0x00,
++            0x00,0x41, 0xFF,0xFF, 0x00,0x00, 0x00,0x41, 0xFF,0xFF,
++            0xFF,0xC0, 0x00,0x01, 0x00,0x00, 0x00,0x00,
++            /* glyf @ 0xA8 (36 bytes): 1 contour, 4 on-curve points forming a 600x600 square */
++            0x00,0x01, 0x00,0x64, 0x00,0x64, 0x02,0xBC, 0x02,0xBC, 0x00,0x03, 0x00,0x00,
++            0x01,0x01,0x01,0x01,
++            0x00,0x64, 0x02,0x58, 0x00,0x00, 0xFD,0xA8,
++            0x00,0x64, 0x00,0x00, 0x02,0x58, 0x00,0x00,
++            0x00,0x00,
++            /* head @ 0xCC (54 bytes + 2 pad) */
++            0x00,0x01,0x00,0x00, 0x00,0x01,0x00,0x00, 0,0,0,0, 0x5F,0x0F,0x3C,0xF5,
++            0x00,0x00, 0x03,0xE8, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
++            0x00,0x00, 0x00,0x00, 0x03,0x20, 0x03,0x20, 0,0, 0,0, 0,0, 0x00,0x00, 0x00,0x00,
++            0x00,0x00,
++            /* hhea @ 0x104 (36 bytes) */
++            0x00,0x01,0x00,0x00, 0x03,0x20, 0xFF,0x38, 0x00,0x00,
++            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00,0x02,
++            /* hmtx @ 0x128 (8 bytes) */
++            0x01,0xF4, 0x00,0x00, 0x03,0x20, 0x00,0x32,
++            /* loca @ 0x130 (6 bytes + 2 pad): g0=0, g1=0, end=18 (36/2) */
++            0x00,0x00, 0x00,0x00, 0x00,0x12, 0x00,0x00,
++            /* maxp @ 0x138 (32 bytes): numGlyphs = 2 */
++            0x00,0x01,0x00,0x00, 0x00,0x02,
++            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++        };
++        enum { FONT2 = 0x2100, DATA2 = 0x3100, SURF2 = 0x5100, TRANS2 = 0x4400, RMETRICS2 = 0x4500 };
++        memcpy(vm_base + DATA2, synth_ttf, sizeof synth_ttf);
++        assert(cellFontOpenFontMemory(lib, (void*)(uintptr_t)DATA2, (u32)sizeof synth_ttf, 0, 2,
++                                      (CellFont*)(uintptr_t)FONT2) == CELL_OK);
++        memset(&ctx, 0, sizeof ctx);
++        ctx.gpr[3] = FONT2; ctx.fpr[1] = 24.0; ctx.fpr[2] = 24.0;
++        ctx_fn(0x297F0E93u)(&ctx);
++        assert((u32)ctx.gpr[3] == CELL_OK);
++
++        cellFontRenderSurfaceInit((CellFontRenderSurface*)(uintptr_t)SURF2, NULL, 96, 1, 96, 96);
++        assert(vm_read32(SURF2 + 0) == 0);
++        memset(&ctx, 0, sizeof ctx);
++        ctx.gpr[3] = FONT2; ctx.gpr[4] = 'A'; ctx.gpr[5] = SURF2;
++        ctx.gpr[8] = RMETRICS2; ctx.gpr[9] = TRANS2;
++        ctx.fpr[1] = 48.0; ctx.fpr[2] = 48.0;
++        ctx_fn(0x88BE4799u)(&ctx);
++        assert((u32)ctx.gpr[3] == CELL_OK);
++        const u32 img_ea = vm_read32(TRANS2 + 0);
++        const u32 pitch  = vm_read32(TRANS2 + 4);
++        const u32 gw     = vm_read32(TRANS2 + 8);
++        const u32 gh     = vm_read32(TRANS2 + 12);
++        assert(img_ea == FONT_SCRATCH_EA);
++        assert(vm_read32(TRANS2 + 16) == FONT_SCRATCH_EA);
++        assert(gw > 0 && gh > 0 && pitch == gw);
++        unsigned nonzero = 0;
++        for (u32 y = 0; y < gh; y++)
++            for (u32 x = 0; x < gw; x++)
++                nonzero += vm_base[img_ea + y * pitch + x] != 0;
++        assert(nonzero > 0);
++    }
++
+     assert(cellFontEndLibrary(lib) == CELL_OK);
+ 
+     printf("test_font_hle_args: PASS\n");

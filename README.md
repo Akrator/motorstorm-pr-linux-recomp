@@ -9,11 +9,11 @@ disc and a decrypted `EBOOT.ELF` from it; the build lifts the game on your machi
 `.gitignore` is an allowlist for that reason.
 
 ## Status
-The port builds, plays the intro in a Vulkan window and has rendered a character-selection-like
-screen. The user navigated using keyboard input and reports reaching a race, but severe rendering
-corruption prevented finishing it. Menu text is missing, and the main menu has not been clearly
-identified. The working Vulkan surface-format fix is currently an uncommitted change in the local
-ps3recomp checkout. See [NOTES.md](NOTES.md) for the evidence and working log.
+The port builds, plays the intro in a Vulkan window, renders menu text and accepts keyboard input;
+menus can be navigated through character selection into a race. The controls screen renders with
+fully legible labels. In-race rendering is still badly broken (a nearly white frame), so the game is
+not playable yet. Vulkan windowing and font fixes live in `patches/` as changes against ps3recomp.
+See [NOTES.md](NOTES.md) for the evidence and working log.
 
 ## Layout
 | Path | What |
