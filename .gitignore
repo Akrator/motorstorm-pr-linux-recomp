@@ -1,0 +1,34 @@
+# ALLOWLIST: everything is ignored unless listed below.
+# Never commit anything from the game or firmware: no EBOOT/ELF, disc files,
+# lifted PPU/SPU output (it embeds game code), SPU dumps, libsre image/lift,
+# PARAM.SFO, logs from runs, or analysis JSON derived from the binary.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/NOTES.md
+!/RECOMP_PROMPT.md
+!/tools/
+!/patches/
+!/port/
+/port/*
+!/port/CMakeLists.txt
+!/port/*.cpp
+!/port/*.c
+!/port/*.h
+!/port/config.toml
+!/port/README.md
+!/port/cmake/
+!/port/tests/
+# Belt and braces for anything binary that might land in an allowed dir
+*.elf
+*.ELF
+*.bin
+*.BIN
+*.prx
+*.sprx
+*.self
+*.iso
+*.psarc
+*.pup
+*.PUP

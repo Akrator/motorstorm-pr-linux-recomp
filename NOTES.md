@@ -1,0 +1,128 @@
+# MotorStorm: Pacific Rift (EU), ps3recomp port: working notes
+
+## Phase 0: setup (2026-11-28)
+- ps3recomp @ e85647a3. venv at `ps3recomp/.venv` (Python 3.14.10).
+- Host gaps found and worked around without sudo:
+  - `ninja` isn't installed system-wide (the shell only has an alias), so it's pip-installed in the venv. Put `ps3recomp/.venv/bin` on PATH.
+  - No Vulkan headers (only the loader `.pc` exists), so Khronos Vulkan-Headers are cloned to `work/deps/Vulkan-Headers`
+    and passed via `-DPS3RECOMP_VULKAN_INCLUDE_DIR=…/work/deps/Vulkan-Headers/include`.
+    (Alternative: `sudo pacman -S vulkan-headers`.)
+- **Toolkit fix:** `CMakeLists.txt` target `test_vulkan_direct_present` was missing
+  `${PS3RECOMP_VULKAN_INCLUDE_DIR}` in its include dirs (its sibling `test_vulkan_backend_smoke`
+  has it). This broke the build whenever the headers weren't in /usr/include. One-line fix, uncommitted.
+- Runtime: `ps3recomp/build/libps3recomp_runtime.a` built, Release, `PS3RECOMP_RSX_VULKAN=ON`.
+- Baseline: 187/187 `tools/test_*.py` pass (they must run *without* `python -I`). C test binaries:
+  2 pass; `test_vulkan_direct_present` needs CLI args (not a failure). ctest has no registered tests.
+
+## Phase 1: disc and binary
+- Disc extracted to `work/disc/` (13 GB incl. PS3_UPDATE/PS3UPDAT.PUP).
+- TROPDIR: `NPWR00214_00`. USRDIR: `EBOOT.BIN`, `ms2.psarc` (4.8 GB asset archive),
+  `audio/`, `gui/video/*.bik` (50 Bink videos), `gui/fonts/*.ttf` (8).
+- No `.sprx`/`.self` modules on the disc.
+- EBOOT.BIN was a retail SELF (key_revision 0x0001). Decrypted with `rpcs3 --decrypt` into
+  `work/game/EBOOT.ELF` (sha256 bbb7fe2545e54847483439f59cda54e907db23a111d7afe9a1b655624886b287).
+- RPCS3 has FW 4.93 installed (`~/.config/rpcs3/dev_flash`) for reference runs.
+
+## Phase 2: static analysis
+### Loader (`analysis/ppu_loader.log`)
+- Entry OPD 0x107b8d8 → code 0x10230, TOC r2 = 0x109fbf0.
+- OPD 0x107b8c8 (size 0x1c328): 14,437 descriptors, 11,722 unique functions.
+- Segments: RX 0x10000 (filesz 0x1018ac8); RW 0x1030000 (filesz 0x2066c4, memsz 0x4206a8).
+- `.text` 0x10230–0xCBDD68; import stubs 0xCBDD9C–0xCC0DDC, giving lifter `--code-end 0xCC0DDC`.
+- `find_functions.py` heuristic: 25,675 functions (`analysis/functions.json`); every OPD address is confirmed a start.
+  The lift uses the OPD list (the docs call it authoritative) and leaves the lifter to promote bl targets.
+
+### Firmware imports: 386 across 25 libraries (`analysis/hle_coverage.md`)
+- 307/386 (79.5%) have handlers: 269 in the generated `ppu_hle_nids.cpp` table, plus 38 registered by name
+  at runtime (`ps3_hle_register_ctx`: sys_net, sysPrxForUser, sys_fs, `_cellGcmInitBody`).
+  Note: the generated table alone *under-reports* coverage.
+- Missing, by expected importance:
+  - **Likely boot-relevant:** cellFont ×6 (cellFontEndLibrary, RenderSurfaceInit/SetScissor,
+    GetCharGlyphMetrics, plus 2 unnamed), cellFontFT InitLibraryFreeTypeWithRevision,
+    cellSpurs LFQueue ×2 (`_cellSpursLFQueuePushBody`, `cellSpursLFQueueDetachLv2EventQueue`),
+    cellGcmSys `_cellGcmFunc15`, cellSysutil `cellSaveDataListAutoSave`.
+  - **Peripheral:** sys_io keyboard ×3, cellKey2char ×1, cellVoice ×2, sceNpTrophy GetTrophyIcon.
+  - **Online / media features (stub-to-error is fine initially):** sceNp ×36, sceNp2 ×6, cellSearchUtility ×8,
+    cellPhotoUtility ×3, cellJpgEnc ×6, sys_net show_ifconfig.
+
+### SPU (`analysis/spu_inventory.md`)
+- 26 embedded SPU ELFs (`spu/images/`), 927 KB:
+  - `binkspu.elf` (Bink video), `spu/msngSPURS_MP3` (MP3 decoder on SPURS),
+    `edgezlib_inflate_task.spu.elf` (Edge zlib, run as SPURS taskset "edgeDecompressorTaskset"),
+  - 17 × `mstream_dsp_*.pic` (MultiStream audio DSP effects: reverb, EQ, compressor, i3dl2, …),
+  - 6 unnamed, larger images (#20–25, 59–150 KB). #20/#21 *contain* C0DEC0DE job modules at
+    +0x80; #22–25 have entry 0x3080 (a SPURS-task-like layout). Identity TBD.
+- 31 `C0DEC0DE` SPU job modules (WWS/Edge-style job format) in the EBOOT's data, extracted to `spu/jobmods/`.
+  Header = 4×ila | entryOffset | imageSize | f3 | f4 | 0xC0DEC0DE. Unlike LBP's, f3/f4 aren't zero.
+- Strings show the SPU usage model: SPURS tasks/tasksets (`cellSpursCreateTaskset`, `CreateTask`,
+  `JoinTaskset`), SPURS LV2 event queues, raw SPU threads for MultiStream (`sys_spu_thread_connect_event`,
+  `write_spu_mb`), spu_printf server. Middleware markers: Havok (65 refs), Edge (63+14), Bink.
+  The SPUs are clearly load-bearing (audio, decompression, video, job-based compute).
+- `spu_ident.py` reports 0 images (it wants unstripped input). Not identified against the middleware DB yet.
+
+### REA
+- **REA can't analyze this binary.** Its Ghidra PPC64 lane admits only the ELFv2 ABI, while PS3 is ELFv1
+  with function descriptors. Hopper, IDA and Kuna have no PowerPC lane, and the installed Ghidra is 12.1.4
+  (REA wants ≥12.2), though the ABI is the real blocker. Session opened and closed with no evidence produced.
+  Plan: use ps3recomp tools for the PPU analysis, and REA later on the native x86-64 port (gdb/rizin, call tracing).
+
+## Phase 3: lift
+- **PPU:** `ppu_lifter.py EBOOT.ELF --functions analysis/EBOOT.functions.json --hle-stubs analysis/EBOOT.imports.json
+  --code-end 0xCC0DDC --chunks 64 -j 32 -o port/recompiled/` (125 s; `lift_ppu.log`).
+  Result: 39,469 functions lifted (OPD seeds plus promoted bl/branch targets), 12,443 unique call targets,
+  791 jump-table dispatchers / 6,479 case targets. **0 `TODO ppu` (unsupported-instruction) markers.**
+  65 files, 1.6 GB, about 370–420k lines per chunk.
+- **SPU ELFs:** `build_spu_workloads.py --input EBOOT.ELF --lifted spu/lifted …`: 26/26 registered,
+  complete=True (`lift_spu.log`, `spu/lifted/inventory.json`).
+- **SPU job modules:** `lift_jobmods.py --engine-elf EBOOT.ELF --out spu/jobmods_lifted --register …/jobmods_register.c`.
+  31 modules, 5,413 functions, registered as verified streamed regions (image ids 200–230).
+  `jobmod_576019cad526_e12040` (105 KB, entry 0x16040, the same code as SPU ELF #20) has 308 "unsupported":
+  **all `.word` data** (ASCII text inside a scanned range), not real instructions.
+- `port/spu/` = symlinks to `spu/lifted/spu_*` + `spu/jobmods_lifted/jobmod_*` + both registration TUs.
+
+## Phase 4: build
+- Configure: `CC=clang CXX=clang++ cmake -S port -B port/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  -DPS3RECOMP_DIR=… -DPS3RECOMP_RSX_VULKAN=ON -DPS3RECOMP_VULKAN_INCLUDE_DIR=…/deps/Vulkan-Headers/include`.
+  clang is required for the SPU musttail dispatch path. Configure found 65 lifted sources, 57 SPU images,
+  a generated HLE table and glslang 16.6.0 (guest shader programs available).
+- Run plan: `PS3_VFS_ROOT=work/disc PS3RECOMP_VK_GUEST_PROGRAMS=1 PS3_TITLE="MotorStorm" port/build/<exe> work/game/EBOOT.ELF`.
+- Build 1: **OK**, 238 s, 0 errors, `port/build/MyGameRecomp` (251 MB). `-j24` peaked well under RAM (112 GB free).
+
+## Phase 5: boot loop
+### Boot 1 (`runs/boot1.log`): no policy module
+Startup runs: CRT/TLS, 17× cellSysmodule loads, VideoOut 1280x720, **SPURS "MotorStorm2" (5 SPUs)**,
+cellGame BootCheck, FIOS 1.3.0 + mediathreads, **Vulkan window on RX 7900 XTX** (guest programs on),
+opens `/dev_bdvd/PS3_GAME/USRDIR/ms2.psarc`. Problems seen:
+1. `wid=0/1/2 PM NOT LIFTED (fp=0x093FC7EE6C9F7E84 size=11520)`: the three "Wws_Job" workloads
+   (EvoDefault, EvoHigh) use a raw SPURS policy module at EA 0x00FFCC80 that isn't an ELF, so no scan finds it.
+2. `CAN'T FIND A SUPPORTED AUDIO RESOLUTION`: the game reads the modes from `cellAudioOutGetDeviceInfo`
+   and finds none, so it skips `cellAudioOutConfigure` (see the external reference below for the cause).
+3. titleId is reported as `BLES00000` (a placeholder; PARAM.SFO is BCES00129). Cache dir `/dev_hdd1/cache/BLES00000`.
+
+### Fix 1: lift the Wws_Job policy module (game-specific, in `port/`)
+- Cut 0x2D00 bytes at file offset 0xFECC80. sha256 145395f1…dfd0d. `SPU_DUMP_MISS` dump of the guest bytes is identical.
+- `wrap_spu_elf.py --base 0xA00 --entry 0xA00`, then `spu_lifter.py --auto-functions --symbol-prefix wwspm_`: 187 funcs, 0 unsupported.
+- `port/wws_pm_register.c` (constructor, fp 0x093FC7EE6C9F7E84, image id 'WWSP'), added to `port/CMakeLists.txt`.
+- Side note: `spu_workload_fingerprint` uses offset basis 1469598103934665603 (one digit short of standard FNV-1a's
+  14695981039346656037). It's consistent across all tools and registrations, so harmless, but a standard FNV
+  won't reproduce the fingerprints.
+
+### Boot 2 (`runs/boot2.log`): policy module resolved
+- `wid=0/1/2 PM resolved`. psarc opened.
+- **Blocker:** SPURS task 0 (taskset 0x10493480, entry EA 0xF98780 = `edgezlib_inflate_task.spu.elf`) sits in
+  WAIT_SIGNAL forever. The PPU thread blocks in `cellSpursEventFlagWait` (flag 0x10494D80, bit 0x0001).
+- Cause (inferred, consistent with the coverage table): the game feeds the task through a SPURS LFQueue
+  (q=0x10494E00, buf=0x10494E80, size 32, depth 12, dir 3 = PPU→SPU). `_cellSpursLFQueuePushBody` (NID 0x8a85674d)
+  **has no handler**, so the push is faked as CELL_OK: no data, no signal.
+- Needed (a general toolkit gap → `libs/spurs/cellSpurs.c` + test): a guest-accurate PPU-side push into the
+  big-endian CellSyncLFQueue line (pop1/push1 counters, bs[] slot states, buffer at +0x18) matching what the
+  lifted SPU consumer does with GETLLAR/PUTLLC, plus signalling the waiting task via eaSignal (+0x70).
+  The init comment in cellSpurs.c says the bs[]/v1 state machine "is not guessed at", so this needs RE of the consumer.
+
+### External reference: papand7/Motorstorm-PacificRift-Recompilation (read-only, cloned to scratchpad)
+- A Windows port of the **same EBOOT** (its `tools/audit_public.py` lists our ELF's sha256 bbb7fe25…b287), on a
+  forked ps3recomp v0.15→v0.17. The README claims menus and full races work.
+- **No licence for its own code** (only third-party notices), so: use it for facts and a roadmap, don't copy code.
+- Its notes confirm our path in order: PM not lifted → WAIT_SIGNAL because of the missing LFQueue PushBody producer
+  (`docs/RESEARCH.md`, "direction-3 LFQueue") → audio: `cellAudioOutGetDeviceInfo` writes modes at +6+4k but the game
+  reads +8+8k (`docs/UPSTREAM_INTEGRATION.md` ~l.1077). Their fork also carries local fixes for FIOS, Bink and cellFont.
