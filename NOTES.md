@@ -376,3 +376,13 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   (from loc_00534FB8) loops back to loc_00534720 unless **the byte at `[[r25] + 0x91]` is non-zero**, followed by a check
   for a status value 0xB. **Next:** read r25 live (the sample script records ctx->gpr), find what object `[r25]` is, watch
   that byte with `PPU_WWATCH=<ea+0x91> PPU_WWATCH_LEN=1` and find which subsystem should set it (loading / Bink / audio).
+- **What the main loop waits for:** r25 = 0x106B267C in every sample, and `[0x106B267C]` is **NULL** after 55 s (so the
+  flag read at +0x91 hits address ~0x91 = 0 and the loop goes round again). `PPU_WWATCH=0x106B267C` (line granularity):
+  one-time init by guest fn 0x00532130 (lr 0x00532184) of a structure at **0x106B2670**: +0x0/+0x4/+0x8 = self/list-head
+  pointers, +0x18/+0x19 = 1. **+0xC (0x106B267C) is never written.** The main loop is waiting for something to be
+  queued/registered in this structure (current job/state/screen?) and nothing ever does.
+- **Next:** find the writers of that structure's +0xC: statically, search the lifted PPU code for functions that call
+  fn 0x00532130's siblings or store to `<obj>+0xC` of this type (start from 0x00532130's callers and the code around the
+  main loop's call chain 005346A8 < 00018518 < 00780170), and at run time check which thread should insert (likely a loader/
+  resource or the state machine). Compare with what the 106b21d0/106b25c0/16f27fb0 worker threads (guest 006F3B48 <
+  009B3528 < 006F4C60, waiting in pthread_cond_wait) are waiting for: they may be the producers, parked on a missing event.
