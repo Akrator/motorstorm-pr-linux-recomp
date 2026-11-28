@@ -553,4 +553,35 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   coordinates, pitch, crop and sampler behavior must be preserved.
 - Next: capture the target before pass 004 and correlate rejected draws with frame, render target and shader hash,
   including rejected events in pass diagnostics or via a bounded opt-in trace. Then isolate the earliest bad write
-  or show whether existing saturated pixels predate the capture. Preserve the user-supplied run artifacts locally.
+
+### Race rendering: diagnostics added, wash-out localised to the scene pass
+- **New opt-in diagnostics** in `libs/video/rsx_draw_engine.c`, off by default, no behaviour change:
+  `RSX_ENGINE_PASS_DUMP_BEFORE=1` snapshots each colour target as `<dir>/beforeNNN_tK.ppm` at pass start; rejected
+  texture bindings are logged to `draws.txt` as `drop texture-bind frame … open-pass … targets …` (they were invisible
+  before, because `pd_note` runs only after a successful bind); `RSX_ENGINE_FP_CONST_DUMP=<file>` writes the fragment
+  constant block that the first draw of each new pipeline runs with. Regression coverage added to
+  `libs/video/tests/test_color_feedback_engine.c` (pre-draw snapshot exists when enabled and is absent by default; a
+  rejection is logged and emits no draw); 53 checks pass and `tools/test_rsx_immediate_vertices.py` stays green.
+- **Pre-pass capture** (`runs/race-before-azNBmSTj`): target A 0x00750000 is already 71.8% near-white *before* pass
+  004's first draw; after its 204 draws it is 78.7%. The wash therefore predates the G-buffer pass and is inherited
+  from earlier frames — A is never cleared in any captured pass, so it keeps the previous frame's saturated content.
+- **Extended capture** (`runs/race-extended-mqNxYQag`, 80 passes over two frames, 1013 guest draws per frame) maps the
+  whole chain. Notable: 0x00ED0000 and 0x01650000 are 100% black at pass close (0x00ED0000 doubles as the zeta and its
+  colour writes are masked off in the depth prepass, pass 001/034/066); the bloom pyramid down/up chain (passes
+  011–016, 019–021, 043–048, 051–053) feeds the composite; pass 032 and pass 064 (the 1280x720 display surface
+  0x00010000) both come out blown out.
+- **Quantified**: the composite is largely independent of scene brightness. Binning scene (pass 022) against composite
+  (pass 032) brightness: where the scene is dark, the composite is mid/bright in 50.7%/45.9% of samples; where the scene
+  is bright, 60.7% bright and 27.9% white. So an additive glow/haze layer dominates the frame rather than the scene.
+  The presented `frame.ppm` of the earlier run was 83% pure white, while the display-surface pass PPM is ~34-39% white
+  — the same order once the additive layers are included, so the present path is not inventing the white.
+- **Shader dump** (`runs/race-shaders-ARoR2LEo`, `RSX_ENGINE_SHADER_DUMP`): the scene pipeline (pipe 49, fp 9e82d74a…,
+  ctrl 0x04008400) ends in `_rsx_srgb_output(...)` on all three targets, and the decompiler's rule
+  (`rsx_fp_srgb_output_enabled`: nonzero SET_SHADER_PACKER 0x1FEC, half exports, non-float target) matches the
+  documented NV4097 behaviour, so sRGB encode is not obviously wrong. The washed-out look is consistent either with
+  double gamma or with an over-bright exposure/brightness constant, and the shader tail uses fp_constants[16..20] for
+  its final scaling — which is what `RSX_ENGINE_FP_CONST_DUMP` is meant to expose.
+- Next: read `fp_constants.txt` from the const-dump run, compare the constants the scene/glow/composite pipelines
+  receive against plausible exposure values, and check whether a slot the title never wrote holds stale data. Keep the
+  sRGB path under suspicion as the alternative (double encode), but change it only with evidence. Preserve the
+  user-supplied run artifacts locally.
