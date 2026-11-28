@@ -1,0 +1,611 @@
+From 4ba71c3097cc84eac5391251d797d5071f21bdd8 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:37:15 +0100
+Subject: [PATCH] SPURS: give each taskset its own workload id and instance
+ entry
+
+spurs_create_taskset hard-coded wid 0 and never entered the taskset in
+the SPURS workload table. Firmware code that maps a waiter id
+(wid << 8 | taskId) back to its taskset through wklInfo[wid].arg then
+landed on whatever ordinary workload held wid 0 and failed with
+CELL_SPURS_TASK_ERROR_INVAL.
+
+Tasksets now take a wid from the same allocator as cellSpursAddWorkload
+(factored out as spurs_workload_alloc_locked), store it at +0x74, and
+publish a wklInfo entry (arg = taskset EA, uniqueId, priorities),
+runnable state, min/max contention and the wklEnabled bit. The entry is
+flagged as a taskset workload, which the coordinator skips: the HLE runs
+taskset tasks itself and there is no policy module to dispatch.
+Shutdown marks the workload shutting down; Join/Destroy remove it.
+With every wid in use, creation falls back to the old wid-0 behaviour.
+
+Test: tools/test_spurs_taskset_wid.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/spurs/cellSpurs.c          | 270 ++++++++++++++++++++++++--------
+ tests/test_spurs_taskset_wid.c  | 159 +++++++++++++++++++
+ tools/test_spurs_taskset_wid.py |  20 +++
+ 3 files changed, 386 insertions(+), 63 deletions(-)
+ create mode 100644 tests/test_spurs_taskset_wid.c
+ create mode 100644 tools/test_spurs_taskset_wid.py
+
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 1d3c7272..4d4ad682 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -60,6 +60,11 @@ typedef struct {
+     u32         maxContention;
+     u32         readyCount;
+     int         started;       /* its SPU program has been dispatched        */
++    /* A taskset's workload (spurs_create_taskset). It holds a real wid and a
++     * real instance entry (arg = the taskset EA) so firmware code that maps a
++     * wid back to its taskset finds it, but the HLE runs the taskset's tasks
++     * itself (spu_taskset_*), so the coordinator never dispatches it. */
++    int         taskset;
+ } SpursWorkload;
+ 
+ typedef struct {
+@@ -1028,11 +1033,116 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
+  * Taskset
+  * =====================================================================*/
+ 
++static s32 spurs_workload_alloc_locked(struct SpursInst* si, u32 spurs_ea,
++                                       u32 pm_ea, u32 sizePm, u64 data,
++                                       const u8* priority_h, u32 minContention,
++                                       u32 maxContention, int taskset, u32* out_wid);
++
++/* The registry and instance locks for a taskset's workload. Unlike
++ * spurs_api_lock this does not ask for a running kernel: CreateTaskset only
++ * ever needed the instance to be known, and the coordinator never dispatches
++ * a taskset workload anyway. Taken in spurs_api_lock's order. */
++static struct SpursInst* spurs_taskset_wkl_lock(u32 spurs_ea)
++{
++    struct SpursInst* si = spurs_inst_find(spurs_ea);
++    if (!si) return NULL;
++    AcquireSRWLockExclusive(&si->lock);
++    if (si->ea != spurs_ea || si->stopping) {
++        ReleaseSRWLockExclusive(&si->lock);
++        return NULL;
++    }
++    AcquireSRWLockExclusive(&s_workload_registry_lock);
++    return si;
++}
++
++/* Take a taskset's workload out of the table and the instance, the way
++ * cellSpursRemoveWorkload does. Caller holds both locks. */
++static void spurs_taskset_wkl_remove_locked(struct SpursInst* si, u32 wid)
++{
++    memset(&s_workloads[wid], 0, sizeof(s_workloads[wid]));
++    vm_write8(si->ea + wkl_state_off(wid), 3);
++    vm_write32(si->ea + SPURS_WKL_ENABLED,
++               vm_read32(si->ea + SPURS_WKL_ENABLED) & ~(0x80000000u >> wid));
++    spurs_scheduler_forget(wid);
++}
++
++/* The wid our table holds for the taskset at taskset_ea on this instance, or
++ * -1. (Its workload's arg is the taskset EA.) */
++static int spurs_taskset_wkl_find_locked(u32 spurs_ea, u32 taskset_ea)
++{
++    for (u32 wid = 0; wid < SPURS_MAX_WID; wid++)
++        if (s_workloads[wid].in_use && s_workloads[wid].taskset &&
++            s_workloads[wid].spurs_ea == spurs_ea &&
++            (u32)s_workloads[wid].data == taskset_ea)
++            return (int)wid;
++    return -1;
++}
++
++/* A taskset is a SPURS workload. Real firmware adds it with
++ * cellSpursAddWorkload-style bookkeeping -- the taskset policy module as the
++ * program, the taskset EA as the workload argument -- and stores the wid in
++ * the taskset (+0x74). Firmware code that is handed a waiter id (wid << 8 |
++ * taskId) maps it back through the instance's wklInfo[wid].arg, so the
++ * taskset must own a real entry: with a hard-coded wid 0 that lookup landed
++ * on whatever ordinary workload held wid 0.
++ *
++ * Fields written (all the instance layout above models; see
++ * spurs_workload_alloc_locked): wklInfo addr = 0 and size = 0 (the HLE has no
++ * resident taskset policy module image), arg = taskset EA, uniqueId, the
++ * priority bytes; wklState = runnable; minContention 1; maxContention;
++ * the wklEnabled bit. The workload's names (nameClass/nameInstance) are not
++ * modelled by this instance layout and stay unset.
++ *
++ * Returns the wid, or -1 when every wid is in use. */
++static int spurs_taskset_add_workload(u32 spurs_ea, u32 taskset_ea,
++                                      u32 priority_ea, u32 maxContention)
++{
++    struct SpursInst* si = spurs_taskset_wkl_lock(spurs_ea);
++    if (!si) return -1;
++    /* Storage re-created as a new taskset without a destroy first: the old
++     * taskset is gone (its bytes were just cleared), so is its workload. */
++    int old = spurs_taskset_wkl_find_locked(spurs_ea, taskset_ea);
++    if (old >= 0) spurs_taskset_wkl_remove_locked(si, (u32)old);
++
++    u8 prio[8];
++    const u8* prio_h = NULL;
++    if (priority_ea && spurs_guest_range_valid(priority_ea, 8)) {
++        memcpy(prio, vm_base + priority_ea, 8);
++        prio_h = prio;
++    }
++    maxContention = spurs_clamp_contention(maxContention ? maxContention : CELL_SPURS_MAX_SPU);
++    u32 wid = 0;
++    s32 rc = spurs_workload_alloc_locked(si, spurs_ea, /*pm*/0, /*sizePm*/0,
++                                         (u64)taskset_ea, prio_h, /*minContention*/1,
++                                         maxContention, /*taskset*/1, &wid);
++    spurs_api_unlock(si);
++    return rc == CELL_OK ? (int)wid : -1;
++}
++
++/* Shutdown (state SHUTTING_DOWN, 3) keeps the workload and its enabled bit:
++ * the HLE does not drain a taskset's tasks, so a task that is still running
++ * can still be woken through its wid. Join/Destroy then remove it. */
++static void spurs_taskset_release_workload(u32 taskset_ea, int remove)
++{
++    if (!taskset_ea || !spurs_guest_range_valid(taskset_ea, 0x80)) return;
++    const u32 spurs_ea = (u32)vm_read64(taskset_ea + CSTS_SPURS);
++    struct SpursInst* si = spurs_taskset_wkl_lock(spurs_ea);
++    if (!si) return;
++    const u32 wid = vm_read32(taskset_ea + CSTS_WID);
++    if (wid < SPURS_MAX_WID && s_workloads[wid].in_use && s_workloads[wid].taskset &&
++        s_workloads[wid].spurs_ea == spurs_ea && (u32)s_workloads[wid].data == taskset_ea) {
++        if (remove) spurs_taskset_wkl_remove_locked(si, wid);
++        else vm_write8(spurs_ea + wkl_state_off(wid), 3);
++        printf("[cellSpurs] taskset 0x%08X workload wid=%u %s\n", taskset_ea, wid,
++               remove ? "removed" : "shutting down");
++    }
++    spurs_api_unlock(si);
++}
++
+ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+-                                u64 args, const u8* priority, u32 maxContention,
++                                u64 args, u32 priority_ea, u32 maxContention,
+                                 u32 taskset_size)
+ {
+-    (void)args; (void)priority; (void)maxContention;
+ 
+     /* Capture the GUEST EAs (raw register values) BEFORE host translation -- the real
+      * BE taskset builder writes to guest memory at these EAs. */
+@@ -1061,7 +1171,15 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+     /* Write the REAL big-endian CellSpursTaskset layout (fork Option-B) so the lifted
+      * SPU leaf + spurs_pm_build_context read valid data (the native writes above are
+      * little-endian = garbage to the SPU). Overwrites 0x00-0x80 with BE fields. */
+-    spurs_taskset_init(taskset_ea, spurs_ea, args, /*wid*/0,
++    int wid = spurs_taskset_add_workload(spurs_ea, taskset_ea, priority_ea, maxContention);
++    if (wid < 0) {
++        /* Every wid is taken. Keep the taskset working as before (the HLE runs
++         * its tasks without a workload entry); only a wid lookup will miss. */
++        fprintf(stderr, "[cellSpurs] CreateTaskset 0x%08X: no free workload id on spurs 0x%08X; "
++                "taskset has no workload entry (wid 0)\n", taskset_ea, spurs_ea);
++        wid = 0;
++    }
++    spurs_taskset_init(taskset_ea, spurs_ea, args, (uint32_t)wid,
+                        taskset_size, /*evf1*/0, /*evf2*/0);
+     g_ydkj_real_taskset_ea = taskset_ea;
+ 
+@@ -1070,15 +1188,16 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+      * (spu_taskset_line_committed). */
+     extern void spu_taskset_register(uint32_t ea);
+     spu_taskset_register(taskset_ea);
+-    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
++    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X wid=%d (real BE layout)\n",
++           taskset_ea, spurs_ea, wid);
+     return CELL_OK;
+ }
+ 
+ s32 cellSpursCreateTaskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+                            u64 args, const u8* priority, u32 maxContention)
+ {
+-    return spurs_create_taskset(spurs, taskset, args, priority, maxContention,
+-                                CSTS_STRUCT_END);
++    return spurs_create_taskset(spurs, taskset, args, (u32)(uintptr_t)priority,
++                                maxContention, CSTS_STRUCT_END);
+ }
+ 
+ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
+@@ -1092,7 +1211,8 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
+     const CellSpursTasksetAttribute* attr_h = GUEST_PTR(attr, const CellSpursTasksetAttribute*);
+     u32 size = attr_h->tasksetSize;
+     if (size != 0x1900u && size != 0x2900u) return (s32)0x80410902u;
+-    return spurs_create_taskset(spurs, taskset, attr_h->args, NULL, 0, size);
++    /* The host-layout attribute keeps no priority or maxContention: defaults. */
++    return spurs_create_taskset(spurs, taskset, attr_h->args, 0, 0, size);
+ }
+ 
+ /* CellSpursTasksetAttribute2 (128 bytes, big-endian in guest memory):
+@@ -1124,15 +1244,16 @@ s32 _cellSpursTasksetAttribute2Initialize(u64 attr_ea, u32 revision)
+ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 attr_ea)
+ {
+     u64 args = 0;
+-    u32 maxContention = 8;
++    u32 maxContention = 8, priority_ea = 0;
+     if (attr_ea) {
++        priority_ea = (u32)attr_ea + TS2ATTR_PRIORITY;
+         if (!spurs_guest_range_valid((u32)attr_ea, TS2ATTR_SIZE)) return (s32)0x8041090Du;
+         args = vm_read64((u32)attr_ea + TS2ATTR_ARGS);
+         maxContention = vm_read32((u32)attr_ea + TS2ATTR_MAX_CONT);
+         if (vm_read32((u32)attr_ea + TS2ATTR_NAME_BUF) & 0xFu) return CELL_SPURS_TASK_ERROR_ALIGN;
+     }
+     if (((u32)(uintptr_t)taskset) & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
+-    s32 rc = spurs_create_taskset(spurs, taskset, args, NULL, maxContention, SPURS_TASKSET2_SIZE);
++    s32 rc = spurs_create_taskset(spurs, taskset, args, priority_ea, maxContention, SPURS_TASKSET2_SIZE);
+     if (rc == CELL_OK) {
+         u32 ts_ea = (u32)(uintptr_t)taskset;
+         /* Only a Taskset2 has the task exit-code array (+0x1980) that the SPU
+@@ -1153,9 +1274,11 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
+ 
+ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
+ {
++    const u32 taskset_ea = (u32)(uintptr_t)taskset;
+     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
+     if (!taskset)
+         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    spurs_taskset_release_workload(taskset_ea, /*remove*/1);
+ 
+     printf("[cellSpurs] DestroyTaskset()\n");
+     return CELL_OK;
+@@ -1163,9 +1286,11 @@ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
+ 
+ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
+ {
++    const u32 taskset_ea = (u32)(uintptr_t)taskset;
+     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
+     if (!taskset)
+         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    spurs_taskset_release_workload(taskset_ea, /*remove*/0);
+ 
+     printf("[cellSpurs] ShutdownTaskset()\n");
+     return CELL_OK;
+@@ -1173,9 +1298,11 @@ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
+ 
+ s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
+ {
++    const u32 taskset_ea = (u32)(uintptr_t)taskset;
+     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
+     if (!taskset)
+         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    spurs_taskset_release_workload(taskset_ea, /*remove*/1);
+ 
+     printf("[cellSpurs] JoinTaskset()\n");
+     /* In a full implementation, wait for all tasks to complete */
+@@ -1672,6 +1799,65 @@ s32 cellSpursTaskExitCodeInitialize(CellSpursTaskExitCode* exitCode)
+  * Workload
+  * =====================================================================*/
+ 
++/* Take the lowest free wid and publish it in the instance. The one allocator
++ * for ordinary workloads and taskset workloads, so their ids never collide.
++ * Caller holds si->lock and s_workload_registry_lock. priority_h: 8 host
++ * bytes, or NULL for 1 on every SPU. */
++static s32 spurs_workload_alloc_locked(struct SpursInst* si, u32 spurs_ea,
++                                       u32 pm_ea, u32 sizePm, u64 data,
++                                       const u8* priority_h, u32 minContention,
++                                       u32 maxContention, int taskset, u32* out_wid)
++{
++    const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
++    for (u32 i = 0; i < nwid; i++) {
++        if (s_workloads[i].in_use) continue;
++        spurs_scheduler_forget(i);
++        si->idle[i] = 0;
++        spu_lockline_lock();
++        vm_base[spurs_ea + wkl_ready_off(i)] = 0;
++        wkl_count_set(spurs_ea, SPURS_WKL_CURCONT, i, si->is2, 0);
++        ef_w16(spurs_ea + wkl_signal_off(i),
++               (u16)(vm_read16(spurs_ea + wkl_signal_off(i)) & ~wkl_signal_bit(i)));
++        ef_line_end(spurs_ea);
++        memset(&s_workloads[i], 0, sizeof(s_workloads[i]));
++        s_workloads[i].in_use = 1;
++        s_workloads[i].taskset = taskset;
++        s_workloads[i].pm = (const void*)(uintptr_t)pm_ea;
++        s_workloads[i].sizePm = sizePm;
++        s_workloads[i].data = data;
++        s_workloads[i].spurs_ea = spurs_ea;
++        s_workloads[i].minContention = minContention;
++        s_workloads[i].maxContention = maxContention;
++        s_workloads[i].readyCount = 0;
++
++        if (priority_h)
++            memcpy(s_workloads[i].priority, priority_h, CELL_SPURS_MAX_SPU);
++        else
++            memset(s_workloads[i].priority, 1, CELL_SPURS_MAX_SPU);
++
++        /* Publish the workload in the REAL BE instance so the game's
++         * inlined kernel protocol (readyCount stores, signal bits, state
++         * reads) and the policy module's own instance DMAs see it. */
++        u32 info = spurs_ea + wkl_info_off(i);
++        vm_write64(info + 0x00, (u64)pm_ea);                 /* addr */
++        vm_write64(info + 0x08, data);                       /* arg  */
++        vm_write32(info + 0x10, sizePm);                     /* size */
++        vm_write32(info + 0x14, i << 24);                    /* uniqueId */
++        for (int b = 0; b < 8; b++)
++            *(vm_base + info + 0x18 + b) = priority_h ? priority_h[b] : 1;
++        *(vm_base + spurs_ea + wkl_state_off(i)) = 2;        /* runnable */
++        if (i < 16)   /* minimum contention has no second set */
++            *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
++        wkl_count_set(spurs_ea, SPURS_WKL_MAXCONT, i, si->is2, maxContention ? maxContention : 1);
++        vm_write32(spurs_ea + SPURS_WKL_ENABLED,
++                   vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
++        *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
++        *out_wid = i;
++        return CELL_OK;
++    }
++    return CELL_SPURS_CORE_ERROR_NOMEM;
++}
++
+ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+                          const void* pm, u32 sizePm, u64 data,
+                          const u8* priority, u32 minContention,
+@@ -1688,61 +1874,18 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+     if (lock_rc) return lock_rc;
+     const u8* priority_h = GUEST_PTR(priority, const u8*);
+ 
+-
+-    const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
+-    for (u32 i = 0; i < nwid; i++) {
+-        if (!s_workloads[i].in_use) {
+-            spurs_scheduler_forget(i);
+-            si->idle[i] = 0;
+-            spu_lockline_lock();
+-            vm_base[spurs_ea + wkl_ready_off(i)] = 0;
+-            wkl_count_set(spurs_ea, SPURS_WKL_CURCONT, i, si->is2, 0);
+-            ef_w16(spurs_ea + wkl_signal_off(i),
+-                   (u16)(vm_read16(spurs_ea + wkl_signal_off(i)) & ~wkl_signal_bit(i)));
+-            ef_line_end(spurs_ea);
+-            s_workloads[i].in_use = 1;
+-            s_workloads[i].pm = pm;
+-            s_workloads[i].sizePm = sizePm;
+-            s_workloads[i].data = data;
+-            s_workloads[i].spurs_ea = spurs_ea;
+-            s_workloads[i].minContention = minContention;
+-            s_workloads[i].maxContention = maxContention;
+-            s_workloads[i].readyCount = 0;
+-
+-            if (priority_h)
+-                memcpy(s_workloads[i].priority, priority_h, CELL_SPURS_MAX_SPU);
+-            else
+-                memset(s_workloads[i].priority, 1, CELL_SPURS_MAX_SPU);
+-
+-            /* Publish the workload in the REAL BE instance so the game's
+-             * inlined kernel protocol (readyCount stores, signal bits, state
+-             * reads) and the policy module's own instance DMAs see it. */
+-            u32 info = spurs_ea + wkl_info_off(i);
+-            vm_write64(info + 0x00, (u64)(uintptr_t)pm);        /* addr */
+-            vm_write64(info + 0x08, data);                       /* arg  */
+-            vm_write32(info + 0x10, sizePm);                     /* size */
+-            vm_write32(info + 0x14, i << 24);                    /* uniqueId */
+-            for (int b = 0; b < 8; b++)
+-                *(vm_base + info + 0x18 + b) = priority_h ? priority_h[b] : 1;
+-            *(vm_base + spurs_ea + wkl_state_off(i)) = 2;        /* runnable */
+-            if (i < 16)   /* minimum contention has no second set */
+-                *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
+-            wkl_count_set(spurs_ea, SPURS_WKL_MAXCONT, i, si->is2, maxContention ? maxContention : 1);
+-            vm_write32(spurs_ea + SPURS_WKL_ENABLED,
+-                       vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
+-            *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
+-
+-            /* wid out-param is guest BE */
+-            vm_write32((u32)(uintptr_t)wid, i);
+-            printf("[cellSpurs] AddWorkload(wid=%u, pm=%p, size=%u)\n",
+-                   i, pm, sizePm);
+-            spurs_api_unlock(si);
+-            return CELL_OK;
+-        }
++    u32 i;
++    s32 rc = spurs_workload_alloc_locked(si, spurs_ea, (u32)(uintptr_t)pm, sizePm, data,
++                                         priority_h, minContention, maxContention,
++                                         /*taskset*/0, &i);
++    if (rc == CELL_OK) {
++        /* wid out-param is guest BE */
++        vm_write32((u32)(uintptr_t)wid, i);
++        printf("[cellSpurs] AddWorkload(wid=%u, pm=%p, size=%u)\n",
++               i, pm, sizePm);
+     }
+-
+     spurs_api_unlock(si);
+-    return CELL_SPURS_CORE_ERROR_NOMEM;
++    return rc;
+ }
+ 
+ /* Real (BE) CellSpursWorkloadAttribute offsets (libspurs layout; the game's
+@@ -2214,7 +2357,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 si->cursor = (wid + 1) % nwid;
+                 if (!(enabled & (0x80000000u >> wid)) ||
+                     vm_read8(ea + wkl_state_off(wid)) != 2 ||
+-                    !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
++                    !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea ||
++                    s_workloads[wid].taskset)   /* runs through spu_taskset_*, no PM here */
+                     continue;
+                 if (!vm_read8(ea + wkl_info_off(wid) + 0x18 + sn))
+                     continue; /* priority zero makes this physical lane ineligible */
+diff --git a/tests/test_spurs_taskset_wid.c b/tests/test_spurs_taskset_wid.c
+new file mode 100644
+index 00000000..5c13c5e1
+--- /dev/null
++++ b/tests/test_spurs_taskset_wid.c
+@@ -0,0 +1,159 @@
++/* A taskset is a SPURS workload with a workload id of its own.
++ *
++ * Firmware code that wakes a waiting SPU task is handed a waiter id
++ * (wid << 8 | taskId) and maps the wid back to its taskset through the SPURS
++ * instance's workload table (wklInfo[wid].arg). The HLE used to create every
++ * taskset with wid 0 and no table entry, so that lookup landed on the title's
++ * own wid-0 workload. This checks that tasksets get ids from the same
++ * allocator as cellSpursAddWorkload, that the instance entry names the
++ * taskset, that the coordinator leaves taskset workloads alone, and that
++ * destroying a taskset gives its id back. Manufactured policy module only,
++ * no game code. */
++#include "../libs/spurs/cellSpurs.c"
++#include <assert.h>
++#include "../runtime/spu/spu_coherency.h"
++
++void spu_indirect_branch(spu_context*);
++uint8_t* vm_base;
++uint32_t ppu_vm_size=0x20000;
++int g_resv_store_active;
++uint32_t g_ww_lo,g_ww_hi,g_barrier_sync_watch;
++uint32_t g_spu_image_src_ea,g_spu_image_ls_start,g_spu_image_span;
++unsigned long long ps3_ms_now(void) { LARGE_INTEGER n,f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f); return n.QuadPart*1000/f.QuadPart; }
++void ppu_resv_break_store(uint64_t ea) {(void)ea;}
++void ps3_ww_report_inline(uint32_t a,uint64_t v,int w){(void)a;(void)v;(void)w;}
++void sys_event_queue_cancel_by_id(u32 id) {(void)id;}
++void sys_event_queue_uncancel_by_id(u32 id) {(void)id;}
++void (*g_rsx_main_release_hook)(uint32_t line);   /* libs/video/rsx_commands.c */
++void ydkj_wake_all_event_flags(void) {}
++uint64_t spurs_pm_build_context(uint8_t* ls,uint32_t a,uint32_t b,uint32_t c,uint32_t d){(void)ls;(void)a;(void)b;(void)c;(void)d;return 0;}
++void spu_thread_publish_ctx(uint32_t tid,void* ctx){(void)tid;(void)ctx;}
++int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init) { vm_write32(id_out, 7u); (void)init; return 0; }
++
++/* The ordinary workload's policy module: exits straight back to the kernel. */
++static void exit_policy(spu_context* c)
++{
++    c->pc=SPURS_PM_EXIT_TO_KERNEL_LS; spu_indirect_branch(c);
++}
++
++#define SPURS   0x1000u     /* CellSpurs, 4096 bytes */
++#define WID_OUT 0x8000u
++#define PRIO    0x8100u
++#define ATTR2   0x8200u
++#define PM      0x9000u
++#define TS1     0x4000u     /* CellSpursTaskset  (0x1900) */
++#define TS2     0xA000u     /* CellSpursTaskset2 (0x2900) */
++
++/* What firmware does with a waiter id, from the guest bytes alone:
++ * wid < 16 (32 with SF1_32_WORKLOADS at +0x74), its wklEnabled bit
++ * (be u32 at +0xB0, bit 31-wid), then wklInfo1[wid] (+0xB00 + wid*0x20)
++ * whose arg (be u64 at +0x08) is the taskset. */
++static u32 lookup_taskset(u32 spurs, u32 waiter)
++{
++    const u32 wid=waiter>>8;
++    const u32 nwid=(vm_read8(spurs+0x74)&0x40)?32u:16u;
++    if (wid>=nwid) return 0;
++    if (!(vm_read32(spurs+0xB0)&(0x80000000u>>wid))) return 0;
++    const u32 info=wid<16 ? spurs+0xB00+wid*0x20 : spurs+0x1000+(wid-16)*0x20;
++    const u32 ts=(u32)vm_read64(info+0x08);
++    if (!ts || ts>=ppu_vm_size-0x80 || vm_read64(ts+0x60)!=spurs || vm_read32(ts+0x74)!=wid) return 0;
++    return ts;
++}
++
++int main(void)
++{
++    vm_base=calloc(1,ppu_vm_size);assert(vm_base);
++    memset(vm_base+PM,0x11,16);
++    spu_workload_register_img(spu_workload_fingerprint(vm_base+PM,16),exit_policy,77,"taskset wid fixture");
++    assert(cellSpursInitialize((CellSpurs*)(uintptr_t)SPURS,2,0,0,0)==0);
++
++    /* The title's own workload first: wid 0. */
++    assert(cellSpursAddWorkload((CellSpurs*)(uintptr_t)SPURS,(u32*)(uintptr_t)WID_OUT,(void*)(uintptr_t)PM,16,0x12340ull,NULL,1,1)==0);
++    const u32 wkl=vm_read32(WID_OUT);
++    assert(wkl==0);
++
++    /* Two tasksets, one of each create path that carries priorities. */
++    static const u8 prio[8]={1,2,3,4,5,6,7,8};
++    memcpy(vm_base+PRIO,prio,8);
++    assert(cellSpursCreateTaskset((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS1,0x5555ull,(const u8*)(uintptr_t)PRIO,3)==0);
++    assert(_cellSpursTasksetAttribute2Initialize(ATTR2,1)==0);
++    assert(cellSpursCreateTaskset2((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS2,ATTR2)==0);
++    const u32 w1=vm_read32(TS1+CSTS_WID), w2=vm_read32(TS2+CSTS_WID);
++    printf("workload wid=%u, taskset wids %u and %u\n",wkl,w1,w2);
++    assert(w1 && w2 && w1!=w2 && w1!=wkl && w2!=wkl && w1<16 && w2<16);
++    assert(vm_read64(TS1+CSTS_SPURS)==SPURS && vm_read64(TS1+CSTS_ARGS)==0x5555ull);
++
++    /* Their instance entries name the tasksets, as a taskset workload would. */
++    const u32 i1=SPURS+0xB00+w1*0x20, i2=SPURS+0xB00+w2*0x20;
++    assert(vm_read64(i1+0x08)==TS1 && vm_read64(i2+0x08)==TS2);
++    assert(vm_read32(i1+0x14)==w1<<24 && vm_read32(i2+0x14)==w2<<24);       /* uniqueId */
++    assert(!memcmp(vm_base+i1+0x18,prio,8));                                 /* CreateTaskset's priorities */
++    for (int b=0;b<8;b++) assert(vm_read8(i2+0x18+b)==1);                   /* Attribute2 defaults */
++    assert(vm_read8(SPURS+0x80+w1)==2 && vm_read8(SPURS+0x80+w2)==2);        /* wklState runnable */
++    assert(vm_read8(SPURS+0x40+w1)==1 && vm_read8(SPURS+0x40+w2)==1);        /* minContention */
++    assert(vm_read8(SPURS+0x50+w1)==3 && vm_read8(SPURS+0x50+w2)==8);        /* maxContention */
++    const u32 enabled=vm_read32(SPURS+0xB0);
++    assert(enabled&(0x80000000u>>wkl) && enabled&(0x80000000u>>w1) && enabled&(0x80000000u>>w2));
++    /* The ordinary workload's entry is untouched. */
++    assert(vm_read64(SPURS+0xB00+0x08)==0x12340ull && vm_read64(SPURS+0xB00)==PM);
++    puts("tasksets get their own workload ids and instance entries PASS");
++
++    /* The firmware-style lookup of a waiter id finds each taskset. */
++    assert(lookup_taskset(SPURS,(w1<<8)|5)==TS1);
++    assert(lookup_taskset(SPURS,(w2<<8)|0)==TS2);
++    assert(lookup_taskset(SPURS,(wkl<<8)|0)==0);   /* wid 0 is the workload, not a taskset */
++    /* And the API views agree. */
++    assert(cellSpursGetTasksetInfo(TS1,0xE000)==0 && vm_read32(0xE000+TSI_WORKLOAD)==w1);
++    assert(cellSpursGetWorkloadInfo(SPURS,w2,0xE000)==0 && vm_read64(0xE000)==TS2);
++    puts("wid -> taskset lookup through the instance PASS");
++
++    /* The coordinator must leave a taskset workload alone even when it looks
++     * requested: the HLE runs its tasks itself and there is no policy module. */
++    vm_write8(SPURS+w1,1);                                      /* wklReadyCount1 */
++    vm_write16(SPURS+0x70,vm_read16(SPURS+0x70)|(0x8000u>>w1)); /* wklSignal1 */
++    Sleep(30);
++    assert(vm_read8(SPURS+w1)==1 && (vm_read16(SPURS+0x70)&(0x8000u>>w1)));
++    assert(!s_wkl_pm[w1].resolved && !s_inst[0].active[w1]);
++    vm_write8(SPURS+w1,0);
++    vm_write16(SPURS+0x70,vm_read16(SPURS+0x70)&~(0x8000u>>w1));
++    puts("the coordinator does not dispatch a taskset workload PASS");
++
++    /* A workload added afterwards gets an id of its own too. */
++    assert(cellSpursAddWorkload((CellSpurs*)(uintptr_t)SPURS,(u32*)(uintptr_t)WID_OUT,(void*)(uintptr_t)PM,16,0,NULL,1,1)==0);
++    const u32 later=vm_read32(WID_OUT);
++    assert(later!=wkl && later!=w1 && later!=w2);
++
++    /* Destroy gives the id back; Shutdown keeps it until Join. */
++    assert(cellSpursDestroyTaskset((CellSpursTaskset*)(uintptr_t)TS1)==0);
++    assert(!(vm_read32(SPURS+0xB0)&(0x80000000u>>w1)) && !s_workloads[w1].in_use);
++    assert(lookup_taskset(SPURS,(w1<<8)|5)==0);
++    assert(cellSpursShutdownTaskset((CellSpursTaskset*)(uintptr_t)TS2)==0);
++    assert(vm_read8(SPURS+0x80+w2)==3 && lookup_taskset(SPURS,(w2<<8))==TS2);
++    assert(cellSpursJoinTaskset((CellSpursTaskset*)(uintptr_t)TS2)==0);
++    assert(!s_workloads[w2].in_use && lookup_taskset(SPURS,(w2<<8))==0);
++    /* The freed ids are reused by the shared allocator. */
++    assert(cellSpursCreateTaskset((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS1,0,NULL,0)==0);
++    assert(vm_read32(TS1+CSTS_WID)==(w1<w2?w1:w2));
++    /* Re-creating over the same storage replaces its old entry, no leak. */
++    const u32 again=vm_read32(TS1+CSTS_WID);
++    assert(cellSpursCreateTaskset((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS1,0,NULL,0)==0);
++    assert(vm_read32(TS1+CSTS_WID)==again && lookup_taskset(SPURS,again<<8)==TS1);
++    puts("taskset destroy/shutdown/join release the workload id PASS");
++
++    /* With all 16 ids taken a taskset is still created (the old behaviour) and
++     * the ordinary workloads keep theirs. */
++    u32 n=0;
++    while (cellSpursAddWorkload((CellSpurs*)(uintptr_t)SPURS,(u32*)(uintptr_t)WID_OUT,(void*)(uintptr_t)PM,16,0,NULL,1,1)==0) n++;
++    assert(n>0);
++    assert(cellSpursCreateTaskset((CellSpurs*)(uintptr_t)SPURS,(CellSpursTaskset*)(uintptr_t)TS2,0,NULL,0)==0);
++    assert(vm_read32(TS2+CSTS_WID)==0 && vm_read64(SPURS+0xB00+0x08)==0x12340ull);
++    puts("a full workload table falls back to the old taskset creation PASS");
++
++    for (unsigned i=0;i<3000;i++) {
++        s32 rc=cellSpursFinalize((CellSpurs*)(uintptr_t)SPURS);
++        if (!rc) break;
++        assert((u32)rc==CELL_SPURS_CORE_ERROR_BUSY); Sleep(1);
++        assert(i+1<3000);
++    }
++    free(vm_base); return 0;
++}
+diff --git a/tools/test_spurs_taskset_wid.py b/tools/test_spurs_taskset_wid.py
+new file mode 100644
+index 00000000..42e022f7
+--- /dev/null
++++ b/tools/test_spurs_taskset_wid.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""Each SPURS taskset holds a workload id of its own (shared allocator, instance entry, release)."""
++import os, platform, subprocess, tempfile
++from pathlib import Path
++if os.name == 'nt':
++    print('SKIP: POSIX fixture'); raise SystemExit(0)
++r=Path(__file__).resolve().parents[1]
++with tempfile.TemporaryDirectory(prefix='spurs-taskset-wid-') as tmp:
++    out=Path(tmp)/'test'
++    units=['spu_channels','spu_drain','spu_lockstep','spu_coherency','spu_workload',
++           'spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap',
++           'spurs_policy_blob_weak','spu_interp']
++    subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',
++        '-ffunction-sections','-fdata-sections',
++        '-Wl,-dead_strip' if platform.system()=='Darwin' else '-Wl,--gc-sections',
++        '-I'+str(r/'include'),'-I'+str(r/'runtime/spu'),'-I'+str(r/'runtime/platform'),
++        str(r/'tests/test_spurs_taskset_wid.c'),str(r/'libs/spurs/spurs_taskset.c'),
++        *[str(r/'runtime/spu'/f'{u}.c') for u in units],
++        str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
++    subprocess.run([str(out)],check=True,timeout=15)
+-- 
+2.56.1
+

@@ -211,3 +211,36 @@ opens `/dev_bdvd/PS3_GAME/USRDIR/ms2.psarc`. Problems seen:
 - Next steps, in order: (1) find the owner of the two mutexes (runtime mutex logs / the guest call chain of 50/51) and
   what the main loop at 005346A8 polls for; (2) check that the Bink SPU taskset makes progress (`spu_workload` logs for
   taskset 0x0135D080); (3) fix the cellAudioOutGetDeviceInfo layout so audio gets configured.
+
+### Session: two helper agents + main thread investigation
+**Workflow:** the ps3recomp fixes (0001-0003) are now committed on a local branch `motorstorm-local` in `ps3recomp/`
+(never pushed; upstream stays clean). Helpers worked in git worktrees branched from it, and their commits were
+cherry-picked back. Full suite: 191/191.
+
+**Helper A: audio-out device info (patch 0004).** Evidence from the lifted code: `func_0043847C` (ppu_recomp_004.cpp
+~l.283840) reads `availableModeCount` at +1 and modes at **+8 + 8k** (type +0, channel +1, fs +2). The runtime wrote 4-byte
+modes at +6 + 4k (no latency u16, no layout u32), so no LPCM mode matched. Fixed in `libs/misc/cellAvconfExt.{c,h}`
+(LPCM 48 kHz 2ch + 5.1; 8ch no longer offered, matching GetSoundAvailability). Test `tools/test_audio_out_device_info.py`.
+**Result:** the "CAN'T FIND A SUPPORTED AUDIO RESOLUTION" message is gone, and `cellAudioOutConfigure` + `cellVideoOut Configure` are called.
+
+**Helper B: taskset workload ids (patch 0005).** Tasksets get wids from the AddWorkload allocator plus a wklInfo
+entry (arg = taskset EA, addr = 0, priorities, state 2, enabled bit) and +0x74. The coordinator skips taskset workloads.
+Test `tools/test_spurs_taskset_wid.py`. Boot: tasksets now get wids 1/4/6/7 (4 tasksets, 2 SPURS instances
+0x1003F180 and 0x10EFA300). **But the firmware wake lookup (libsre 0x020125D8) still returns INVAL:** the bridge handled all 8
+wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or state. **Keep the port bridge.**
+
+**Main investigation (step 1/2/3):**
+- The "blocked mutex" threads were transient: `MUTEX_WATCH=1` reports no wait > 5 s. Not the blocker.
+- The intro video `gui_intro_eu.bik` is read **once** (256 KB, the BIKi header) and never again.
+- binkspu.elf (taskset 0x0135D080 in the earlier run) is NOT stuck: it cycles on its event flag (1554 sets, never "sleeping").
+- **The real wait:** the "Multistream PPU Update Thread" (guest tid 15, entry 0x0108D430) blocks in `cellSpursEventFlagWait`
+  on flag **0x0140F000** (pattern 0x0001). It was answered 9 times, then never again. It's set by an SPU workload,
+  presumably the MultiStream SPU side (msngSPURS_MP3 / mstream_dsp_* images). The audio fix didn't change this.
+- `cellAudioPortStart` is called twice; `cellAudioSetNotifyEventQueue` (imported) is never called.
+
+**Next steps:**
+1. Find which SPU task/workload sets EF 0x0140F000 (EF_ADDR/taskset of the flag; which image runs there) and why it stops
+   after 9 rounds: input starvation (avStream MP3 data / file reads), a lost wake, or an audio-port tick it waits for.
+2. Check why Bink reads the .bik only once (Bink IO thread: blocked on what?), possibly downstream of 1.
+3. Optional: make the firmware wid lookup succeed (fill wklInfo.addr with a plausible taskset PM EA and check what
+   0x020125D8 tests), then retire the bridge.

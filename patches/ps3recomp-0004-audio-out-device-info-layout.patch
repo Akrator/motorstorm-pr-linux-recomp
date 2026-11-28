@@ -1,0 +1,276 @@
+From a8dc564ae3acae70da74948ad106e6121f9ee698 Mon Sep 17 00:00:00 2001
+From: Akrator <22471628+Akrator@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:35:01 +0100
+Subject: [PATCH] cellAvconfExt: write CellAudioOutDeviceInfo in the guest
+ layout games read
+
+CellAudioOutSoundMode is 8 bytes (type, channel, fs, reserved, be32 layout)
+and CellAudioOutDeviceInfo has a be16 latency at +6, so the modes start at
++8 with stride 8. The runtime's structs lacked both fields and wrote the
+modes at +6 + 4*k. MotorStorm: Pacific Rift (guest 0x43847C) reads the mode
+count at +1 and type/channel/fs at +8/+9/+10 + 8*k, found no LPCM 48 kHz
+mode, printed "CAN'T FIND A SUPPORTED AUDIO RESOLUTION" and never called
+cellAudioOutConfigure.
+
+GetDeviceInfo now writes field by field with vm_write8/16/32 and lists
+LPCM 48 kHz stereo and 5.1, the same maximum GetSoundAvailability already
+reports (6); GetSoundAvailability2 no longer claims 8 channels that no
+listed mode offers.
+
+Test: tools/test_audio_out_device_info.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/misc/cellAvconfExt.c                    | 58 ++++++------
+ libs/misc/cellAvconfExt.h                    | 13 +++
+ libs/misc/tests/test_audio_out_device_info.c | 96 ++++++++++++++++++++
+ tools/test_audio_out_device_info.py          | 17 ++++
+ 4 files changed, 158 insertions(+), 26 deletions(-)
+ create mode 100644 libs/misc/tests/test_audio_out_device_info.c
+ create mode 100644 tools/test_audio_out_device_info.py
+
+diff --git a/libs/misc/cellAvconfExt.c b/libs/misc/cellAvconfExt.c
+index 2ab88b8e..dd90cb2e 100644
+--- a/libs/misc/cellAvconfExt.c
++++ b/libs/misc/cellAvconfExt.c
+@@ -64,44 +64,50 @@ s32 cellAudioOutGetSoundAvailability2(u32 audioOut, u32 type, u32 fs, u32 ch, u3
+ 
+     if (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM &&
+         (fs & CELL_AUDIO_OUT_FS_48KHZ) &&
+-        (ch == CELL_AUDIO_OUT_CHNUM_2 || ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))
+-        return 1; /* available */
++        (ch == CELL_AUDIO_OUT_CHNUM_2 || ch == CELL_AUDIO_OUT_CHNUM_6))
++        return 1; /* available: the modes cellAudioOutGetDeviceInfo lists */
+ 
+     return 0;
+ }
+ 
++/* The LPCM modes this runtime offers, at 48 kHz: stereo and 5.1, the same
++ * maximum cellAudioOutGetSoundAvailability reports (6 channels). */
++static const u8 s_lpcm_channels[] = { CELL_AUDIO_OUT_CHNUM_2, CELL_AUDIO_OUT_CHNUM_6 };
++
+ s32 cellAudioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex,
+                                CellAudioOutDeviceInfo* info)
+ {
+-    (void)audioOut;
+-    (void)deviceIndex;
++    uint32_t ea = (uint32_t)(uintptr_t)info;
++    u32 i;
+ 
+     printf("[cellAvconfExt] AudioOutGetDeviceInfo(out=%u, dev=%u)\n",
+            audioOut, deviceIndex);
+ 
+-    if (!info)
++    if (!ea)
+         return CELL_EINVAL;
+-    info = GUEST_PTR(info, CellAudioOutDeviceInfo*);
+-
+-    memset(info, 0, sizeof(CellAudioOutDeviceInfo));
+-
+-    /* Report the mode set a real PS3 reports. Golden trace (RPCS3.log, real YDKJ boot):
+-     *   "found support for Linear PCM 2 Ch. / 5.1 Ch. / 7.1 Ch."
+-     *   "found support for Dolby Digital 5.1 Ch. / DTS 5.1 Ch."
+-     * Advertising a single stereo mode here while GetSoundAvailability reports 5.1/7.1 is
+-     * self-inconsistent, and middleware (FMOD) validates these against each other. */
+-    info->portType = 0; /* HDMI */
+-    info->state = 2;    /* connected */
+-    info->availableModeCount = 3;
+-    info->availableModes[0].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+-    info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
+-    info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
+-    info->availableModes[1].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+-    info->availableModes[1].channel = CELL_AUDIO_OUT_CHNUM_6;
+-    info->availableModes[1].fs      = CELL_AUDIO_OUT_FS_48KHZ;
+-    info->availableModes[2].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+-    info->availableModes[2].channel = CELL_AUDIO_OUT_CHNUM_8;
+-    info->availableModes[2].fs      = CELL_AUDIO_OUT_FS_48KHZ;
++
++    /* Written field by field at the guest offsets (see CellAudioOutDeviceInfo
++     * in the header): portType +0, availableModeCount +1, state +2,
++     * latency (be16) +6, availableModes[k] at +8 + 8*k = { type, channel, fs,
++     * reserved, layout (be32) }. MotorStorm: Pacific Rift (guest 0x43847C)
++     * reads count at +1 and type/channel/fs at +8/+9/+10 + 8*k; with the modes
++     * at +6 + 4*k it found no LPCM mode and never configured audio. */
++    for (i = 0; i < (u32)sizeof(CellAudioOutDeviceInfo); i++)
++        vm_write8(ea + i, 0);
++
++    vm_write8(ea + 0, 0);   /* portType: HDMI */
++    vm_write8(ea + 1, (u8)sizeof(s_lpcm_channels));
++    vm_write8(ea + 2, 2);   /* state: available */
++    vm_write16(ea + 6, 0);  /* latency */
++    for (i = 0; i < (u32)sizeof(s_lpcm_channels); i++) {
++        uint32_t m = ea + 8 + 8 * i;
++        vm_write8(m + 0, CELL_AUDIO_OUT_CODING_TYPE_LPCM);
++        vm_write8(m + 1, s_lpcm_channels[i]);
++        vm_write8(m + 2, CELL_AUDIO_OUT_FS_48KHZ);
++        vm_write32(m + 4, s_lpcm_channels[i] == CELL_AUDIO_OUT_CHNUM_2
++                              ? CELL_AUDIO_OUT_SPEAKER_LAYOUT_2CH
++                              : CELL_AUDIO_OUT_SPEAKER_LAYOUT_6CH_LREClr);
++    }
+ 
+     return CELL_OK;
+ }
+diff --git a/libs/misc/cellAvconfExt.h b/libs/misc/cellAvconfExt.h
+index 9ab90ee1..b27ea732 100644
+--- a/libs/misc/cellAvconfExt.h
++++ b/libs/misc/cellAvconfExt.h
+@@ -44,11 +44,23 @@ extern "C" {
+  * Types
+  * -----------------------------------------------------------------------*/
+ 
++/* Speaker layouts (CellAudioOutSoundMode.layout) */
++#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_DEFAULT      0x00000000
++#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_2CH          0x00000001
++#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_6CH_LREClr   0x00010000
++
++/* Guest layouts: the multi-byte fields are big-endian in guest memory, so
++ * write them with vm_write16/32 at the offsets below, never through these
++ * structs on the host. A sound mode is 8 bytes and the mode array starts at
++ * +8 (after the u16 latency); MotorStorm: Pacific Rift reads the modes at
++ * +8 + 8*k (type +0, channel +1, fs +2). The old 4-byte mode without layout
++ * and the missing latency put them at +6 + 4*k, so no mode ever matched. */
+ typedef struct CellAudioOutSoundMode {
+     u8  type;
+     u8  channel;
+     u8  fs;
+     u8  reserved;
++    u32 layout;          /* big-endian */
+ } CellAudioOutSoundMode;
+ 
+ typedef struct CellAudioOutDeviceInfo {
+@@ -56,6 +68,7 @@ typedef struct CellAudioOutDeviceInfo {
+     u8  availableModeCount;
+     u8  state;
+     u8  reserved[3];
++    u16 latency;         /* big-endian */
+     CellAudioOutSoundMode availableModes[16];
+ } CellAudioOutDeviceInfo;
+ 
+diff --git a/libs/misc/tests/test_audio_out_device_info.c b/libs/misc/tests/test_audio_out_device_info.c
+new file mode 100644
+index 00000000..7ba7a709
+--- /dev/null
++++ b/libs/misc/tests/test_audio_out_device_info.c
+@@ -0,0 +1,96 @@
++/*
++ * test_audio_out_device_info - cellAudioOutGetDeviceInfo guest layout.
++ *
++ * MotorStorm: Pacific Rift (guest 0x43847C) reads CellAudioOutDeviceInfo as
++ * availableModeCount at +1 and each mode's type/channel/fs at +8/+9/+10 + 8*k
++ * (the mode is 8 bytes: type, channel, fs, reserved, be32 layout; the u16
++ * latency sits at +6). It requires type LPCM and fs & 48kHz. The runtime used
++ * to write the modes at +6 + 4*k, so the game found no usable mode and never
++ * called cellAudioOutConfigure. GetSoundAvailability must agree with the list.
++ *
++ *   cc -std=gnu17 -I include -o test_audio_out_device_info libs/misc/tests/test_audio_out_device_info.c
++ */
++
++#include "../cellAvconfExt.c"
++
++#include <assert.h>
++
++/* ppu_memory.h hooks the runtime supplies; inert here. */
++uint8_t* vm_base;
++int g_resv_store_active = 0;
++uint32_t g_ww_lo = 0, g_ww_hi = 0;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++int  spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t addr) { (void)addr; }
++void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*))
++{ (void)nid; (void)name; (void)fn; }
++
++static uint8_t arena[0x400];
++
++static uint32_t be32_at(uint32_t ea)
++{
++    return (uint32_t)arena[ea] << 24 | (uint32_t)arena[ea + 1] << 16 |
++           (uint32_t)arena[ea + 2] << 8 | arena[ea + 3];
++}
++
++int main(void)
++{
++    const uint32_t INFO = 0x100;
++    int k, n, saw2 = 0;
++
++    _Static_assert(sizeof(CellAudioOutSoundMode) == 8, "sound mode is 8 bytes");
++    _Static_assert(offsetof(CellAudioOutDeviceInfo, latency) == 6, "latency at +6");
++    _Static_assert(offsetof(CellAudioOutDeviceInfo, availableModes) == 8, "modes at +8");
++    _Static_assert(sizeof(CellAudioOutDeviceInfo) == 8 + 16 * 8, "136 bytes");
++
++    vm_base = arena;
++    memset(arena, 0xCC, sizeof arena);   /* stale stack contents */
++
++    assert(cellAudioOutGetDeviceInfo(0, 0, NULL) == CELL_EINVAL);
++    assert(cellAudioOutGetDeviceInfo(0, 0, (CellAudioOutDeviceInfo*)(uintptr_t)INFO) == CELL_OK);
++
++    /* Nothing outside the 136-byte struct is touched; the unused tail is zero. */
++    assert(arena[INFO - 1] == 0xCC && arena[INFO + 136] == 0xCC);
++
++    n = arena[INFO + 1];                                 /* availableModeCount */
++    assert(n >= 1 && n <= 16);
++    assert(arena[INFO + 6] == 0 && arena[INFO + 7] == 0); /* latency */
++    for (k = n; k < 16; k++)
++        for (int b = 0; b < 8; b++)
++            assert(arena[INFO + 8 + 8 * k + b] == 0);
++
++    for (k = 0; k < n; k++) {
++        uint32_t m = INFO + 8 + 8 * k;                   /* the game's stride */
++        uint8_t type = arena[m + 0], ch = arena[m + 1], fs = arena[m + 2];
++        assert(type == CELL_AUDIO_OUT_CODING_TYPE_LPCM);
++        assert(fs & CELL_AUDIO_OUT_FS_48KHZ);
++        assert(ch == 2 || ch == 6 || ch == 8);
++        assert(arena[m + 3] == 0);
++        assert(be32_at(m + 4) == (ch == 2 ? CELL_AUDIO_OUT_SPEAKER_LAYOUT_2CH
++                                          : CELL_AUDIO_OUT_SPEAKER_LAYOUT_6CH_LREClr));
++        if (ch == 2) saw2 = 1;
++        /* Every listed mode is one the availability queries confirm. */
++        assert(cellAudioOutGetSoundAvailability(0, type, fs, 0) >= ch);
++        assert(cellAudioOutGetSoundAvailability2(0, type, fs, ch, 0) == 1);
++    }
++    assert(saw2);                                        /* stereo always there */
++
++    /* The maximum availability reports is a listed mode, and nothing above it. */
++    {
++        int max = cellAudioOutGetSoundAvailability(0, CELL_AUDIO_OUT_CODING_TYPE_LPCM,
++                                                   CELL_AUDIO_OUT_FS_48KHZ, 0);
++        int listed = 0;
++        for (k = 0; k < n; k++)
++            if (arena[INFO + 8 + 8 * k + 1] == max) listed = 1;
++        assert(listed);
++        for (int ch = max + 1; ch <= 8; ch++)
++            assert(cellAudioOutGetSoundAvailability2(0, CELL_AUDIO_OUT_CODING_TYPE_LPCM,
++                                                     CELL_AUDIO_OUT_FS_48KHZ, ch, 0) == 0);
++    }
++
++    puts("test_audio_out_device_info: OK");
++    return 0;
++}
+diff --git a/tools/test_audio_out_device_info.py b/tools/test_audio_out_device_info.py
+new file mode 100644
+index 00000000..aa861fa0
+--- /dev/null
++++ b/tools/test_audio_out_device_info.py
+@@ -0,0 +1,17 @@
++"""cellAudioOutGetDeviceInfo writes the SDK guest layout (modes at +8 + 8*k) the game reads."""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++src = 'test_audio_out_device_info.c'
++with tempfile.TemporaryDirectory(prefix='audio-out-device-info-') as tmp:
++    binary = Path(tmp) / Path(src).stem
++    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-UNDEBUG', '-I' + str(root / 'include'),
++                    str(root / 'libs/misc/tests' / src), '-lm', '-o', str(binary)], check=True)
++    result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
++    print((result.stdout.strip().splitlines() or [''])[-1] or src + ': (no output)')
++    if result.returncode:
++        print(result.stderr[-2000:])
++        raise SystemExit(src + ': FAIL')
+-- 
+2.56.1
+
