@@ -48,6 +48,10 @@ Generated inputs live next to this repo (ignored): `game/EBOOT.ELF`, `disc/`, `p
 `port/spu/`, and optionally `fw_private/libsre/` (from your own firmware, see NOTES.md).
 The exact commands are in NOTES.md, phases 3 and 4.
 
+## Acknowledgements
+Developed with help from Claude (Anthropic) via [Claude Code](https://claude.com/claude-code); commits it
+contributed to carry a `Co-Authored-By: Claude` line.
+
 ## Licence
 MIT, see [LICENSE](LICENSE). The template files from ps3recomp keep ps3recomp's MIT notice.
 Not affiliated with Sony Interactive Entertainment or Evolution Studios.
