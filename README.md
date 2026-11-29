@@ -13,10 +13,12 @@ The port builds, plays the intro in a Vulkan window, renders menu text and accep
 menus can be navigated through character selection into a race. The controls screen renders with
 fully legible labels. The nearly white race frame was auto-exposure stuck at its maximum, because the
 title reads small render targets back with the CPU; patch 0015 writes them back to guest memory, and the
-runner enables it by default (`PS3RECOMP_ENG_WRITEBACK_SMALL=4096`, set `0` to disable). The race now
-renders recognisably in headless captures, with a grainy sky and background still to fix; it is not yet
-confirmed on a host screen. Vulkan windowing, font and render-target write-back fixes live in `patches/`
-as changes against ps3recomp.
+runner enables it by default (`PS3RECOMP_ENG_WRITEBACK_SMALL=4096`, set `0` to disable). The grainy
+background came from motion blur reading garbage velocities: the velocity shaders pack two half-floats by
+reading the 32-bit register that shares their storage on NV40, which patch 0016 models in the fragment
+decompiler (on by default in the runner, `PS3RECOMP_FP_HR_ALIAS=0` disables it). The race now renders
+cleanly in headless captures; it is not yet confirmed on a host screen. Vulkan windowing, font, render-target
+write-back and register-aliasing fixes live in `patches/` as changes against ps3recomp.
 See [NOTES.md](NOTES.md) for the evidence and working log.
 
 ## Layout

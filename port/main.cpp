@@ -459,6 +459,17 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_ENG_WRITEBACK_SMALL", "4096", 0);
 #endif
     }
+    /* Its velocity passes compute two halves in H0 and store them by reading
+     * R0, which on NV40 is the same storage (ps3recomp patch 0016). Without
+     * the aliasing model the motion blur reads garbage velocities and the
+     * race background turns to grain. Off with PS3RECOMP_FP_HR_ALIAS=0. */
+    if (!getenv("PS3RECOMP_FP_HR_ALIAS")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_FP_HR_ALIAS", "1");
+#else
+        setenv("PS3RECOMP_FP_HR_ALIAS", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

@@ -787,3 +787,59 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - Proposal, not done: make write-back of small targets the default for this port (for example
     `PS3RECOMP_ENG_WRITEBACK_SMALL=4096` in the launcher, or a narrower rule once the target is known), after the
     user confirms on the host.
+- **Grainy sky/background, loop iteration 1 (2026-11-29).** Same-run evidence from `runs/race-chain-verify-IfVrevby`:
+  - The scene target after passes 4 and 8–11 and the resolve `0x01DD0000` are clean: palms, sky and vehicles
+    are sharp. The grain enters in the final composite `fp EC1909F9FAFF9167`, a motion blur. It reads velocity
+    from `0x01650000` as `Y16_X16_FLOAT`, jitters with a 32×32 B8 noise texture (`0x02190000`), takes taps of
+    the half-resolution image `0x022D0000` along the velocity, and mixes by `saturate(100·|v|)`. Wrong velocities
+    give large jittered blur everywhere, which matches the grain.
+  - The velocity pass `fp 4AC194C3498EB3D6` computes the velocity in `h0.xy` and outputs `UP4UB(R0.x)`: on
+    NV40, R0 holds the halves H0/H1, so it stores the two halves' bytes in the RGBA8 target. The decompiler kept
+    `r[]`/`h[]` separate, so `r[0].x` read 0.
+  - **Opt-in `PS3RECOMP_FP_HR_ALIAS=1`** (`rsx_fp_decompiler.c` `fp_alias_scan`/`_rsx_r_from_h`): an R register
+    the program never writes, while it writes H(2n)/H(2n+1), is read as those halves packed. Test
+    `test_fp_hr_alias.c` (11 checks; a mutation is caught) and its HLSL compiles with glslangValidator. Capture
+    `runs/race-chain-hralias-eHpThlGQ`: 9 programs aliased, the velocity pass now writes packed halves (target
+    alpha fraction = 1 went 63 % → 0 %). **The grain is unchanged.**
+  - Next hypothesis (not tested): the byte path from the RGBA8 target to the `Y16_X16_FLOAT` read. UP4UB stores
+    R=lo(x), G=hi(x), B=lo(y), A=hi(y). The engine writes the surface to guest memory as A,R,G,B, and the decode
+    reads a big-endian word as Y:X, giving scrambled halves. The hardware order is not derivable here, so a raw
+    dump (`RSX_ENGINE_FRAME_CHAIN_RAW_TARGET=0x01650000`, float RGBA `.f32` per full image; frame chain test 48
+    checks) is being captured to choose the byte order empirically: the right one gives small, spatially smooth
+    velocities.
+- **Grainy background FIXED (opt-in), loop 2026-11-29.**
+  - Cause: NV40 H/R register aliasing. The velocity passes (`fp 4AC194C3498EB3D6`, `91C778D9E6E20E7D`, and the
+    full-screen camera-motion pass `FA53C8513C4E85BB`) write the velocity into `H0.xy` and output `UP4UB(R0.x)`,
+    i.e. the two halves' bytes, which the composite's motion blur reads back as `Y16_X16_FLOAT`. With separate
+    `r[]`/`h[]` arrays the velocity was garbage. In `runs/race-chain-velraw-71lpKMrr` only the vehicles decoded
+    sane, and the static world (the camera-motion pass, which writes R0 itself before H0.xy) was garbage, exactly
+    where the grain was.
+  - Raw byte analysis (`RSX_ENGINE_FRAME_CHAIN_RAW_TARGET`) confirmed that the engine's existing
+    RGBA8 → `Y16_X16_FLOAT` path decodes correctly packed halves as x = G:R, y = A:B; the byte order needed no
+    change.
+  - **`PS3RECOMP_FP_HR_ALIAS=1`** (`rsx_fp_decompiler.c`, off by default) works per R lane, in program order. A
+    lane is H-owned once H writes since its last R write covered both halves; an R write makes it R-owned again;
+    a half-lane H write leaves it mixed (reads `r[]`). Reads of r[n] take H-owned lanes from the packed halves
+    (`_rsx_ra`/`_rsx_r_from_h`).
+    - Two earlier variants were wrong. "R never written" (`runs/race-chain-hralias-eHpThlGQ`) missed the
+      camera-motion pass, so the grain stayed. "Whole register, program order"
+      (`runs/race-chain-hralias2-dRjPxK7Z`) removed the grain but aliased partial writes in 110 programs,
+      including the scene shader, and the image fell to mean 0.087 (4.6× too dark).
+    - Test `test_fp_hr_alias.c` (15 checks: off by default; never-written R; R then H; H then R; half-lane H write;
+      R1/H2–H3 mapping; byte packing). A mutation is caught and the HLSL compiles with glslangValidator. All other
+      suites pass, with and without the switch.
+  - **Result, `runs/race-chain-hralias3-JZ4vMiwb`:**
+    - Velocity sane on 100 % of written pixels (was 9 %).
+    - Display mean RGB (0.40, 0.38, 0.29), the same as before aliasing; exposure c33 = 0.626; no resync.
+    - `present.ppm`/`last_live.ppm` show a clean, sunny race (sky, palms, rocks, sand, vehicles, HUD). The agent
+      checked this visually; the user has not yet confirmed it on screen.
+    - 129 programs contain aliased reads. Any of them could still differ from hardware where lanes are mixed.
+  - Remaining visible detail: a thin dark strip at the right edge of the frame (not investigated).
+  - Proposal (user decides): export as patch 0016 and enable `PS3RECOMP_FP_HR_ALIAS=1` by default in the runner,
+    like 0015.
+- **Patch 0016 exported, runner default on (2026-11-29).** `patches/ps3recomp-0016-fp-half-register-aliasing.patch`
+  (decompiler + `test_fp_hr_alias.c`) applies cleanly on HEAD + 0013–0015. On that clean base: alias test 15/15,
+  HLSL compiles with glslangValidator, the draw-engine suite passes with and without the switch, and the
+  feedback test passes 50/50. `port/main.cpp` sets `PS3RECOMP_FP_HR_ALIAS=1` unless the variable is set. A
+  defaults-only capture without the variable (`runs/race-chain-defaults-hy5yomYg`) shows 130 programs aliased,
+  velocity sane on 100 % of written pixels, display mean (0.41, 0.38, 0.29) and no resync.

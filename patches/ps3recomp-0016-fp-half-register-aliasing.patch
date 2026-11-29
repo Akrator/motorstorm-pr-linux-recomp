@@ -1,0 +1,309 @@
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index c2c760e8..46da0631 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -388,13 +388,82 @@ static const char* input_expr(u32 input_src)
+     }
+ }
+ 
++/* NV40 register-file aliasing (PS3RECOMP_FP_HR_ALIAS=1, off by default).
++ * The 16-bit H registers are the halves of the 32-bit R registers: H(2n) and
++ * H(2n+1) occupy Rn. Rn.x holds the bit patterns of H(2n).x and .y, Rn.y of
++ * H(2n).z and .w, Rn.z and .w those of H(2n+1). A program can compute two
++ * halves in H0 and pack them by reading R0. MotorStorm: Pacific Rift's
++ * velocity passes end with UP4UB(R0.x) after writing H0.xy, so the RGBA8
++ * target receives the two halves a later pass samples as Y16_X16_FLOAT; its
++ * camera-motion pass writes R0 itself first, and the H0.xy write then replaces
++ * R0.x. The decompiler keeps two arrays, so read through r[0] that output was
++ * stale and the motion blur sampled at random offsets.
++ *
++ * Model, in program order and per R lane: a lane is H-owned once H writes
++ * since its last R write covered BOTH halves of it; an R write to the lane
++ * makes it R-owned again; an H write to only one half of an R-owned lane
++ * leaves it mixed, which keeps reading r[] (one half would be stale either
++ * way). A read of r[n] takes each H-owned lane from the packed halves and
++ * every other lane from r[n], so a program without H-owned lanes has
++ * unchanged text. Branches are not followed (program order). */
++enum { FP_LANE_R = 0, FP_LANE_H = 1, FP_LANE_MIXED = 2 };
++#if defined(_MSC_VER) && !defined(__clang__)
++static __declspec(thread) unsigned char s_fp_lane[24][4];
++static __declspec(thread) int s_fp_alias_on;
++#else
++static _Thread_local unsigned char s_fp_lane[24][4];   /* FP_LANE_* per R lane */
++static _Thread_local int s_fp_alias_on;
++#endif
++
++static int fp_alias_enabled(void)
++{
++    const char* e = getenv("PS3RECOMP_FP_HR_ALIAS");
++    return e && *e && atoi(e) != 0;
++}
++
++/* After an instruction writes `mask` (bit 0 = x .. bit 3 = w) of its dest. */
++static void fp_alias_note_write(u32 dst_idx, int dst_half, u32 mask)
++{
++    if (!s_fp_alias_on) return;
++    if (!dst_half) {
++        if (dst_idx >= 24u) return;
++        for (u32 c = 0; c < 4; c++) if (mask & (1u << c)) s_fp_lane[dst_idx][c] = FP_LANE_R;
++        return;
++    }
++    const u32 n = dst_idx / 2u;
++    if (n >= 24u) return;
++    const u32 base = (dst_idx & 1u) * 2u;          /* H(2n) -> lanes x,y; H(2n+1) -> z,w */
++    for (u32 k = 0; k < 2; k++) {
++        const u32 halves = (mask >> (2u * k)) & 3u;  /* H lanes (x,y) or (z,w) */
++        unsigned char* st = &s_fp_lane[n][base + k];
++        if (halves == 3u) *st = FP_LANE_H;
++        else if (halves && *st != FP_LANE_H) *st = FP_LANE_MIXED;
++    }
++}
++
++/* The source text for r[n] under the lane model: "r[n]" when no lane is
++ * H-owned, otherwise a float4 taking H-owned lanes from the packed halves. */
++static void fp_alias_r_base(u32 n, char* buf, u32 size)
++{
++    int any = 0;
++    if (s_fp_alias_on && n < 24u)
++        for (u32 c = 0; c < 4; c++) any |= s_fp_lane[n][c] == FP_LANE_H;
++    if (!any) { snprintf(buf, size, "r[%u]", n); return; }
++    u32 m = 0;
++    for (u32 c = 0; c < 4; c++) if (s_fp_lane[n][c] == FP_LANE_H) m |= 1u << c;
++    snprintf(buf, size, "_rsx_ra(r[%u], h[%u], h[%u], %uu)", n, 2u * n, 2u * n + 1u, m);
++}
++
+ /* Build the swizzled/negated/abs'd HLSL for one source into `buf`. */
+ static void emit_src(const Src* s, u32 input_src, int persp, const float* k, int has_k,
+                      int buffered, u32 constant_slot, char* buf, u32 bufsz)
+ {
+     char base[96];
+     if (s->type == FP_REG_TYPE_TEMP) {
+-        snprintf(base, sizeof(base), "%s[%u]", s->half ? "h" : "r", s->index);
++        if (!s->half)
++            fp_alias_r_base(s->index, base, sizeof base);
++        else
++            snprintf(base, sizeof(base), "h[%u]", s->index);
+     } else if (s->type == FP_REG_TYPE_INPUT) {
+         /* SRC2.perspective_corr on a texcoord read (TC0..TC9) multiplies it
+          * by 1/w (RPCS3 FragmentProgramDecompiler: "Perspective correct flag
+@@ -417,7 +486,7 @@ static void emit_src(const Src* s, u32 input_src, int persp, const float* k, int
+             snprintf(base, sizeof(base), "float4(0,0,0,0)");
+     }
+ 
+-    char swz[160];
++    char swz[256];
+     snprintf(swz, sizeof(swz), "(%s).%s", base, s->swz);
+ 
+     const char* pre = "";
+@@ -701,6 +770,8 @@ static int rsx_fp_decompile_internal(
+      * Emitting the preamble here would mean guessing it. */
+     Out o = { out, out_size, 0, 1 };
+     out[0] = '\0';
++    s_fp_alias_on = fp_alias_enabled();
++    memset(s_fp_lane, 0, sizeof s_fp_lane);
+     int uses_pack = 0;   /* a pack or unpack opcode was decoded: the preamble gets its helpers */
+     out_puts(&o,
+         "    float4 r[48]; float4 h[48];\n"
+@@ -842,7 +913,7 @@ static int rsx_fp_decompile_internal(
+          * (RPCS3 RSXFragmentProgram.h SRC2); on a branch the word is an
+          * address instead. */
+         const int persp = !is_branch && (w3 >> 31) != 0;
+-        char a[200], b[200], c[200];
++        char a[320], b[320], c[320];
+         emit_src(
+             &s0, input_src, persp, k, has_k, buffered, constant_slot,
+             a, sizeof(a));
+@@ -1238,6 +1309,8 @@ static int rsx_fp_decompile_internal(
+             if (has_dest) {
+                 const int target = fp_export_target(dst_idx, dst_half);
+                 if (target >= 0) wrote[dst_half][target] = 1;
++                fp_alias_note_write(dst_idx, dst_half,
++                                    (w0 >> FP_OUT_MASK_SHIFT) & 0xFu ? (w0 >> FP_OUT_MASK_SHIFT) & 0xFu : 0xFu);
+             }
+         }
+ 
+@@ -1411,6 +1484,20 @@ static int rsx_fp_decompile_internal(
+      * Ascension's level had programs that called _rsx_expand_input with no
+      * definition and failed to compile. */
+     if (gamma_units || strstr(o.p, "_rsx_gamma_input(")) fp_gamma_helper(&p);
++    if (strstr(o.p, "_rsx_ra(")) out_puts(&p,
++        /* R(n) read with lanes `m` H-owned: those from the packed halves of
++         * H(2n)/H(2n+1), the rest from r[n] (fp_alias_r_base). */
++        "float4 _rsx_r_from_h(float4 a, float4 b) {\n"
++        "    return float4(asfloat(f32tof16(a.x) | (f32tof16(a.y) << 16)),\n"
++        "                  asfloat(f32tof16(a.z) | (f32tof16(a.w) << 16)),\n"
++        "                  asfloat(f32tof16(b.x) | (f32tof16(b.y) << 16)),\n"
++        "                  asfloat(f32tof16(b.z) | (f32tof16(b.w) << 16)));\n"
++        "}\n"
++        "float4 _rsx_ra(float4 r, float4 a, float4 b, uint m) {\n"
++        "    float4 p = _rsx_r_from_h(a, b);\n"
++        "    return float4((m & 1u) ? p.x : r.x, (m & 2u) ? p.y : r.y,\n"
++        "                  (m & 4u) ? p.z : r.z, (m & 8u) ? p.w : r.w);\n"
++        "}\n");
+     if (expand_units || bx2_units || strstr(o.p, "_rsx_expand_input(")) fp_expand_helper(&p);
+     /* NV40 pack/unpack. A packed word travels on in a float's bits, so the
+      * packs bitcast and the unpacks bitcast back; the sRGB forms follow
+diff --git a/libs/video/tests/test_fp_hr_alias.c b/libs/video/tests/test_fp_hr_alias.c
+new file mode 100644
+index 00000000..fbbe3aca
+--- /dev/null
++++ b/libs/video/tests/test_fp_hr_alias.c
+@@ -0,0 +1,158 @@
++/* NV40 H/R register aliasing in the fragment decompiler
++ * (PS3RECOMP_FP_HR_ALIAS=1): R(n) is read as the packed halves of H(2n) and
++ * H(2n+1) when the latest write to that storage, in program order, went
++ * through an H register; off by default.
++ * Also checks the packing the helper performs, byte for byte, against the
++ * two halves a later Y16_X16_FLOAT read must see. Synthetic ucode only.
++ *
++ * Build: cc -std=gnu17 -I include -I libs/video -I libs/video/tests \
++ *   libs/video/tests/test_fp_hr_alias.c libs/video/rsx_fp_decompiler.c -lm
++ * With argv[1] it also writes the aliased program's HLSL there, for an
++ * offline compile check (glslangValidator -D -S frag -e main <file>). */
++#include "rsx_fp_decompiler.h"
++#include "rsx_test_programs.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static unsigned checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++#define OUT_HALF      (1u << 7)
++#define SRC_HALF      (1u << 8)
++#define SRC_REG(i)    ((u32)(i) << 2)
++#define MASK_XY       (0x3u << 9)
++#define OP_UP4UB      0x28u
++
++static char g_hlsl[1 << 16];
++
++/* MOV h<dst>.xy, COL0 ; UP4UB h0, r<src>.x ; END. r_written 1 puts a
++ * MOV r<src>, COL0 before the H write (the H write then owns the bits),
++ * 2 after it (R(src) is the program's own value again when read). */
++static int build(u8* fp, u32 h_dst, u32 r_src, int r_written)
++{
++    u32 n = 0;
++    if (r_written == 1) {
++        rsx_test_fp_instr(fp + 16 * n++, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++                          RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_OUTREG(r_src),
++                          RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    }
++    rsx_test_fp_instr(fp + 16 * n++, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | MASK_XY | OUT_HALF |
++                      RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_OUTREG(h_dst),
++                      RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    if (r_written == 2) {
++        rsx_test_fp_instr(fp + 16 * n++, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++                          RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_OUTREG(r_src),
++                          RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    }
++    rsx_test_fp_instr(fp + 16 * n++, RSX_TEST_FP_OPC(OP_UP4UB) | RSX_TEST_FP_MASK_XYZW | OUT_HALF |
++                      RSX_TEST_FP_OUTREG(0) | RSX_TEST_FP_END,
++                      SRC_REG(r_src) | RSX_TEST_FP_SWZ_IDENT);
++    return (int)(16 * n);
++}
++
++static int decompile(const u8* fp, int bytes)
++{
++    g_hlsl[0] = 0;
++    return rsx_fp_decompile_buffered_ex(fp, (u32)bytes, 0x40u, 0, g_hlsl, sizeof g_hlsl, NULL);
++}
++
++/* IEEE half of a float, round to nearest even, as HLSL f32tof16. */
++static u16 f32tof16(float f)
++{
++    u32 x; memcpy(&x, &f, 4);
++    const u32 sign = (x >> 16) & 0x8000u;
++    int e = (int)((x >> 23) & 0xFF) - 127 + 15;
++    u32 m = x & 0x7FFFFFu;
++    if (e <= 0) {
++        if (e < -10) return (u16)sign;
++        m |= 0x800000u;
++        const u32 shift = (u32)(14 - e);
++        u32 h = m >> shift;
++        const u32 rem = m & ((1u << shift) - 1u), half = 1u << (shift - 1u);
++        if (rem > half || (rem == half && (h & 1u))) h++;
++        return (u16)(sign | h);
++    }
++    if (e >= 31) return (u16)(sign | 0x7C00u);
++    u32 h = ((u32)e << 10) | (m >> 13);
++    const u32 rem = m & 0x1FFFu;
++    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) h++;
++    return (u16)(sign | h);
++}
++
++int main(int argc, char** argv)
++{
++    u8 fp[64];
++    int n;
++
++    /* Default: unchanged text, R0 read as its own (never written) register. */
++    unsetenv("PS3RECOMP_FP_HR_ALIAS");
++    n = build(fp, 0, 0, 0);
++    T(decompile(fp, n) >= 0, "default program decompiles");
++    T(strstr(g_hlsl, "_rsx_up4ub(((r[0]).xyzw).x)") && !strstr(g_hlsl, "_rsx_ra("),
++      "aliasing is off by default");
++
++    /* On: R0 never written, H0 written -> R0 reads the packed H0/H1 halves. */
++    setenv("PS3RECOMP_FP_HR_ALIAS", "1", 1);
++    T(decompile(fp, n) >= 0, "aliased program decompiles");
++    T(strstr(g_hlsl, "_rsx_up4ub(((_rsx_ra(r[0], h[0], h[1], 1u)).xyzw).x)") != NULL,
++      "R0 read as the halves of H0 and H1");
++    T(strstr(g_hlsl, "float4 _rsx_ra(float4 r, float4 a, float4 b, uint m)") != NULL,
++      "the aliasing helper is defined when used");
++    if (argc > 1) {
++        FILE* f = fopen(argv[1], "w");
++        if (f) { fputs(g_hlsl, f); fclose(f); }
++    }
++
++    /* On: R0 written, then H0 -- the later H write owns R0's bits
++     * (MotorStorm's camera-motion velocity pass). */
++    n = build(fp, 0, 0, 1);
++    T(decompile(fp, n) >= 0, "R-then-H program decompiles");
++    T(strstr(g_hlsl, "_rsx_up4ub(((_rsx_ra(r[0], h[0], h[1], 1u)).xyzw).x)") != NULL,
++      "an H write after an R write replaces what R reads");
++
++    /* On: H0 written, then R0 -- R0 keeps its own value when read. */
++    n = build(fp, 0, 0, 2);
++    T(decompile(fp, n) >= 0, "H-then-R program decompiles");
++    T(strstr(g_hlsl, "_rsx_up4ub(((r[0]).xyzw).x)") && !strstr(g_hlsl, "_rsx_ra("),
++      "an R write after the H write keeps the program's own value");
++
++    /* On: H3 (the upper half of R1) written, R1 read -> h[2], h[3]. */
++    n = build(fp, 3, 1, 0);
++    T(decompile(fp, n) >= 0, "R1 program decompiles");
++    T(strstr(g_hlsl, "_rsx_ra(r[1], h[2], h[3], 4u)") != NULL, "R1 aliases H2 and H3");
++    /* On: R0 written, then only H0.z (half of R0.y): no lane is wholly
++     * H-owned, so R0 keeps reading r[0] -- the partial write that made the
++     * scene shaders read garbage under a whole-register model. */
++    {
++        u8 p[48];
++        rsx_test_fp_instr(p, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++                          RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_OUTREG(0),
++                          RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++        rsx_test_fp_instr(p + 16, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | (0x4u << 9) | OUT_HALF |
++                          RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_OUTREG(0),
++                          RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++        rsx_test_fp_instr(p + 32, RSX_TEST_FP_OPC(OP_UP4UB) | RSX_TEST_FP_MASK_XYZW | OUT_HALF |
++                          RSX_TEST_FP_OUTREG(1) | RSX_TEST_FP_END,
++                          SRC_REG(0) | RSX_TEST_FP_SWZ_IDENT);
++        T(decompile(p, 48) >= 0, "partial-H program decompiles");
++        T(strstr(g_hlsl, "_rsx_up4ub(((r[0]).xyzw).x)") && !strstr(g_hlsl, "_rsx_ra("),
++          "a half-lane H write leaves the R lane on r[]");
++    }
++    unsetenv("PS3RECOMP_FP_HR_ALIAS");
++
++    /* The packing: R0.x = half(H0.x) | half(H0.y) << 16, unpacked by UP4UB
++     * into bytes x = low byte of half(H0.x) ... w = high byte of half(H0.y). */
++    {
++        const float vx = 0.015625f, vy = -0.25f;
++        const u16 hx = f32tof16(vx), hy = f32tof16(vy);
++        T(hx == 0x2400u && hy == 0xB400u, "reference half conversion");
++        const u32 packed = (u32)hx | ((u32)hy << 16);
++        const u8 b[4] = { (u8)packed, (u8)(packed >> 8), (u8)(packed >> 16), (u8)(packed >> 24) };
++        T(b[0] == 0x00 && b[1] == 0x24 && b[2] == 0x00 && b[3] == 0xB4,
++          "UP4UB of the aliased R0.x yields the two halves' bytes, x first");
++    }
++
++    printf("fp h/r alias checks=%u failures=%u\n", checks, failures);
++    return failures ? 1 : 0;
++}
