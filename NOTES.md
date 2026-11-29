@@ -1116,3 +1116,70 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - Whether menus that use `framdcn.ttf` change noticeably; they should grow by about 13 %.
 - **Proposal, not done:** make it the runner default as patch 0024 after the user's on-screen check, including
   the menus.
+
+## Performance: race frame rate (2026-11-29)
+
+- **Baseline:**
+  - Headless, defaults through patch 0024; `PS3RECOMP_VK_FPS=1`, guest frames per second.
+  - Menus ~77–80, race loading ~33, start-grid intro 11–15.
+  - **Racing after the countdown: ~3 fps** (`runs/race-chain-perf-GcmwHgac`, `runs/race-chain-perfovl-fPmWEYx3`).
+- **Tools added (local, `tools/race_capture.sh`):**
+  - `PROFILE_PERF=1`: perf, paused, then 20 s of racing. Only plain `-e cpu-clock:u` opens here; `-F` and `-g`
+    fail with `perf_event_paranoid=2`.
+  - `PROFILE_STACKS=race`: gdb stack samples from 20 to 40 s into the race.
+  - Profile runs end after their window.
+- **CPU profile** (`runs/race-chain-perfrec-3FpNefNh`):
+  - `spu_overlay_note_get` took 14 % of CPU, plus ~5.6 % in rwlock calls. Its embedded-module scan compared every
+    16-byte offset of every SPU GET with every module head.
+  - Opt-in `PS3RECOMP_SPU_OVL_FILTER=1` (`runtime/spu/spu_channels.c`) adds a hashed head bitmap. Test
+    `runtime/spu/tests/test_spu_ovl_filter.c`; the existing overlay and lifted-start tests pass on and off.
+  - It removes that cost from the profile (`runs/race-chain-perfovl-fPmWEYx3`) **but not from the frame rate**:
+    the game used only ~22 CPU-seconds in 20 s, so it was not CPU-bound.
+- **Where the time went:**
+  - Stack samples (`runs/race-chain-stacksrace-BsPvytNd`): the main thread (T1) is in `sys_timer_usleep` from
+    `func_0072E1E0` in 36/38 samples.
+  - `PS3_POLLTOP`/`PS3_WAIT_OBJ`/`PPU_WWATCH` (`runs/race-chain-polltop-NR6aVd84`,
+    `runs/race-chain-waitobj-oCOEvis7`, `runs/race-chain-wwatch-2Czn9su4`) show it polls the GCM control block's
+    REF word at `0x20002008`, which the HLE writes as the RSX consumes commands. So **the game waits for the RSX**.
+  - A usleep(30) really takes ~90 µs; that is not the cause.
+  - The RSX thread is in `vk_submit_and_wait` from `vk_eng_draw` in 31/38 samples: every draw is submitted and
+    waited for on its own, over 1000 round trips per race frame.
+- **Test `VK_DRAW_BATCH=1`** (an existing toolkit option, off by default; up to 512 draws per submission, never
+  tried on this title before):
+  - `runs/race-chain-batch-4cf1od2q`: intro **~23–25 fps** (was 11–15); **racing 7–12 fps** (was ~3).
+  - The picture is correct: exposure, sky and HUD as with 0023/0024 (agent visual check of `last_live.ppm`).
+  - Error lines are unchanged: only the 313 offline `cellNetCtl` lines that the baseline has too.
+- **Proposal, not done:** make `VK_DRAW_BATCH=1` the runner default after the user's on-screen check, and keep
+  `PS3RECOMP_SPU_OVL_FILTER=1` as a CPU saving.
+- **Next lead:** after batching, find what still keeps racing under 30 fps. Re-run `PROFILE_STACKS=race` with
+  batching on and look for remaining forced flushes (readbacks such as the 0015 write-back at each present,
+  feedback copies and uploads that still submit and wait).
+
+### Performance iteration 2 (2026-11-29): render-pass merging
+
+- **Observations with batching on** (`runs/race-chain-stacksbatch-SLPlQqMn`):
+  - The main thread still polls the GCM REF word in 31/38 samples.
+  - The RSX thread waits in `vk_eng_flush` → `vk_submit_and_wait` (17/38), texture-bind submits (3) and depth
+    readbacks (2).
+  - `VK_DRAW_BATCH_MAX=1024` changed nothing: racing 7–11 fps (`runs/race-chain-batch1024-3A2kGIJg`). So the
+    number of flushes is not the cost; the GPU time behind each flush is.
+- **Cause:** every batched draw began its own render pass behind a full memory barrier
+  (`vk_cmd_after_everything`), so the GPU ran a frame's ~1400 draws strictly one after another.
+- **Opt-in `PS3RECOMP_VK_RP_MERGE=1`** (`rsx_vulkan_backend.c`, `s_rpm`/`vk_rp_close`):
+  - A batched draw into the same render pass and framebuffer as the open one continues it, with no barrier,
+    unless it samples one of its own colour or depth targets.
+  - The open pass is ended in `vk_cmd_after_everything`, `vk_barrier_image_on` and `vk_submit_and_wait`, which
+    every other recorder goes through; `vk_begin` resets the state.
+  - The batching log line now also counts passes and merged draws.
+  - GPU test `libs/video/tests/test_vulkan_rp_merge.c`: **12 checks** (merge, draw order, a clear in between, a
+    target switch, the submit closes). `test_vulkan_res_scale` still passes 14.
+- **Result** (`runs/race-chain-rpmerge-o47B5wXi`):
+  - Intro **~32–34 fps** (was ~24); **racing 14–21 fps** (was 7–12; ~3 before batching).
+  - 2,097,430 of 2,283,148 draws merged (92 %); 185,718 render passes.
+  - No Vulkan errors. The picture is correct (agent check of `last_live.ppm`: exposure, sky, HUD, boost gauge).
+- **Next lead:** with merging, the remaining waits are the per-flush submit-and-wait (synchronous, every 512
+  operations), texture-bind submits (`sink_bind_textures` → `vk_eng_submit_and_wait`), and depth or colour
+  readbacks.
+  - Make the flush asynchronous: double-buffer the batch rings and command buffers, wait only when they are
+    reused or when the guest needs bytes.
+  - Find why texture binds submit.

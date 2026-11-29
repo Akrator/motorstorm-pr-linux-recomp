@@ -1,0 +1,152 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 8754c9c9..2277570f 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2224,6 +2224,29 @@ typedef struct { uint8_t* bytes; uint32_t span; uint32_t canon; int image_id; }
+ static spu_ovl_embedded s_ovl_emb[SPU_OVL_EMBEDDED_MAX];
+ static int s_ovl_emb_count = 0;   /* published with release, read with acquire */
+ 
++/* Pre-filter for spu_overlay_scan_embedded (PS3RECOMP_SPU_OVL_FILTER=1): a
++ * 65536-bit set of hashed module heads (first 8 bytes). The scan compared
++ * every 16-byte offset of every GET against every module head -- 14 % of a
++ * MotorStorm: Pacific Rift race's CPU time -- although heads almost never
++ * match. A clear bit proves no module starts at that offset; a set bit falls
++ * through to the exact compare, so the result is unchanged. Bits are set
++ * before the count that publishes the module. */
++static uint64_t s_ovl_emb_heads[65536 / 64];
++
++static inline uint32_t spu_ovl_head_hash(const uint8_t* p)
++{
++    uint64_t x;
++    memcpy(&x, p, 8);
++    return (uint32_t)((x * 0x9E3779B97F4A7C15ull) >> 48);
++}
++
++static int spu_ovl_filter_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_SPU_OVL_FILTER"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
+ int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span, uint32_t canon, int image_id)
+ {
+     if (!code || span < 16 || image_id <= 0 || !canon || canon >= SPU_LS_SIZE ||
+@@ -2234,6 +2257,8 @@ int spu_overlay_register_embedded_reloc(const uint8_t* code, uint32_t span, uint
+     memcpy(copy, code, span);
+     spu_ovl_embedded* e = &s_ovl_emb[s_ovl_emb_count];
+     e->bytes = copy; e->span = span; e->canon = canon; e->image_id = image_id;
++    { const uint32_t h = spu_ovl_head_hash(copy);
++      __atomic_fetch_or(&s_ovl_emb_heads[h >> 6], 1ull << (h & 63u), __ATOMIC_RELAXED); }
+     __atomic_store_n(&s_ovl_emb_count, s_ovl_emb_count + 1, __ATOMIC_RELEASE);
+     return 1;
+ }
+@@ -2312,7 +2337,12 @@ static void spu_overlay_scan_embedded(spu_context* ctx, uint32_t ea, const uint8
+     if (!n || !size) return;
+     spu_overlay_check_pending(ctx, lsa, size);
+     if (size < 16) return;
++    const int filter = spu_ovl_filter_enabled();
+     for (uint32_t off = 0; off + 16 <= size; off += 16) {
++        if (filter) {
++            const uint32_t h = spu_ovl_head_hash(ls + off);
++            if (!(s_ovl_emb_heads[h >> 6] & (1ull << (h & 63u)))) continue;
++        }
+         for (int i = 0; i < n; i++) {
+             const spu_ovl_embedded* e = &s_ovl_emb[i];
+             if (memcmp(ls + off, e->bytes, 16) != 0) continue;
+diff --git a/runtime/spu/tests/test_spu_ovl_filter.c b/runtime/spu/tests/test_spu_ovl_filter.c
+new file mode 100644
+index 00000000..71d09735
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_ovl_filter.c
+@@ -0,0 +1,90 @@
++/* PS3RECOMP_SPU_OVL_FILTER=1: the hashed module-head pre-filter in
++ * spu_overlay_scan_embedded must not change what is found.
++ *  - a module at a 16-byte-aligned offset deep inside a 16 KiB GET is still
++ *    mapped at the right LS address (no false negative);
++ *  - a GET of non-repeating junk maps nothing;
++ *  - almost every junk offset is rejected by the bit test alone (the point of
++ *    the filter: fewer than 1 % fall through to the full compare).
++ * Synthetic bytes only. Build: as test_spu_overlay_embedded.c (CI source list
++ * without spu_channels.c, which this file includes). */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "spu_workload.h"
++#include "../spu_channels.c"
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++
++static uint8_t g_guest_mem[1u << 16];
++uint8_t* vm_base = g_guest_mem;
++uint32_t ppu_vm_size = 0;
++void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
++unsigned long long ps3_ms_now(void)                    { return 0; }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
++int      g_resv_store_active = 0;
++uint32_t g_barrier_sync_watch = 0;
++void (*g_spurs_kernel_hook)(uint32_t) = 0;
++uint32_t g_ydkj_spurs_ctx_ea = 0;
++uint32_t g_ydkj_real_spurs_ea = 0;
++uint32_t g_ydkj_real_taskset_ea = 0;
++uint32_t g_ydkj_real_taskid = 0;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
++void ydkj_wake_all_event_flags(void)                   { }
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void spu_thread_publish_ctx(uint32_t tid, void* ctx)   { (void)tid; (void)ctx; }
++uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskId,
++                                uint32_t spuNum, uint32_t dmaTagId)
++{ (void)ls; (void)taskset_ea; (void)taskId; (void)spuNum; (void)dmaTagId; return 0; }
++
++static void fill(uint8_t* p, uint32_t n, uint32_t seed)
++{
++    uint32_t x = 0x9E3779B9u ^ (seed * 0x85EBCA6Bu);
++    for (uint32_t i = 0; i < n; i++) {
++        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++        p[i] = (uint8_t)(x >> 24);
++    }
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_SPU_OVL_FILTER", "1", 1);
++    assert(spu_ovl_filter_enabled());
++
++    static uint8_t mod[0x400];
++    fill(mod, sizeof mod, 21);
++    assert(spu_overlay_register_embedded_reloc(mod, sizeof mod, 0x20080, 931));
++    { const uint32_t h = spu_ovl_head_hash(mod);
++      assert(s_ovl_emb_heads[h >> 6] & (1ull << (h & 63u))); }
++
++    spu_context* ctx = (spu_context*)calloc(1, sizeof *ctx);
++    assert(ctx);
++    ctx->ls = ctx->ls_store;
++
++    /* Junk only: nothing mapped, and the bit test rejects nearly every offset. */
++    const uint32_t dst = 0x10000, size = 0x4000;
++    uint8_t* ls = ctx->ls + dst;
++    fill(ls, size, 22);
++    uint32_t through = 0;
++    for (uint32_t off = 0; off + 16 <= size; off += 16) {
++        const uint32_t h = spu_ovl_head_hash(ls + off);
++        if (s_ovl_emb_heads[h >> 6] & (1ull << (h & 63u))) through++;
++    }
++    assert(through * 100u < size / 16u);
++    spu_overlay_note_get(ctx, 0x13200000u, ls, size);
++    for (unsigned k = 0; k < 4; k++) assert(ctx->resident_code[k].image_id != 931);
++
++    /* The module 0x1230 bytes into the GET: found and mapped there. */
++    fill(ls, size, 23);
++    memcpy(ls + 0x1230, mod, sizeof mod);
++    spu_overlay_note_get(ctx, 0x13300000u, ls, size);
++    int slot = -1;
++    for (unsigned k = 0; k < 4; k++) if (ctx->resident_code[k].image_id == 931) slot = (int)k;
++    assert(slot >= 0);
++    assert(ctx->resident_code[slot].lsa == dst + 0x1230);
++    assert(ctx->resident_code[slot].source_ea == 0x13300000u + 0x1230);
++
++    printf("spu ovl filter: PASS (%u of %u junk offsets reach the full compare)\n", through, size / 16u);
++    free(ctx);
++    return 0;
++}

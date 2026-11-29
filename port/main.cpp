@@ -548,6 +548,38 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_FONT_EM_SCALE", "1", 0);
 #endif
     }
+    /* Racing was paced by one GPU submit-and-wait per draw (over 1000 per
+     * frame): the title polls the GCM REF word until the RSX catches up.
+     * The Vulkan backend's draw batching (up to 512 draws per submission)
+     * takes racing from ~3 to 7-12 fps. Off with VK_DRAW_BATCH=0. */
+    if (!getenv("VK_DRAW_BATCH")) {
+#ifdef _WIN32
+        _putenv_s("VK_DRAW_BATCH", "1");
+#else
+        setenv("VK_DRAW_BATCH", "1", 0);
+#endif
+    }
+    /* The SPU overlay scan compared every 16-byte offset of every DMA GET with
+     * every embedded module head: 14 % of a race's CPU time. A hashed head
+     * pre-filter gives the same result. Off with PS3RECOMP_SPU_OVL_FILTER=0. */
+    if (!getenv("PS3RECOMP_SPU_OVL_FILTER")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_SPU_OVL_FILTER", "1");
+#else
+        setenv("PS3RECOMP_SPU_OVL_FILTER", "1", 0);
+#endif
+    }
+    /* Even batched, every draw opened its own render pass behind a full
+     * barrier, so the GPU ran a frame's ~1400 draws one after another.
+     * Consecutive draws into the same target now share a pass: racing went
+     * from 7-12 to 14-21 fps. Off with PS3RECOMP_VK_RP_MERGE=0. */
+    if (!getenv("PS3RECOMP_VK_RP_MERGE")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_VK_RP_MERGE", "1");
+#else
+        setenv("PS3RECOMP_VK_RP_MERGE", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

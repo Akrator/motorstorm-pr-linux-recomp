@@ -5,6 +5,7 @@
 # usage: tools/race_capture.sh [label] [extra VAR=value ...]
 #   e.g. tools/race_capture.sh subrect PS3RECOMP_ENG_FEEDBACK_SUBRECT=1
 # PROFILE_STACKS=1 (in the caller's environment) runs the game under gdb with
+# (PROFILE_STACKS=race samples 20-40 s into the race instead of the loading)
 # tools/stack_sampler.py and samples every thread's stack during the race
 # loading screen into <dir>/stacks.txt. <dir>/timing.txt gets the loading time
 # (vehicle confirmed -> first race-sized frame), with 1 s resolution.
@@ -22,6 +23,19 @@ launcher=()
 if [ -n "${PROFILE_STACKS:-}" ]; then
     launcher=(gdb -q -batch -x "$PWD/tools/stack_sampler.py" --args)
 fi
+# PROFILE_PERF=1 runs the game under perf (user space only, so it works with
+# perf_event_paranoid=2; plain cpu-clock:u, since -F and -g fail to open
+# here), paused, and records PROFILE_PERF_SECONDS (default
+# 20) of racing, starting PROFILE_PERF_AFTER (default 20) s after the first
+# race-sized frame, into <dir>/perf.data. Read it with perf report -i.
+perf_on=0
+if [ -n "${PROFILE_PERF:-}" ]; then
+    mkfifo "$out/perf.ctl" "$out/perf.ack"
+    launcher=(perf record -e cpu-clock:u --delay=-1 --control "fifo:$out/perf.ctl,$out/perf.ack" -o "$out/perf.data" --)
+    perf_on=1
+fi
+# Keep the control fifo open for writing for the whole run (perf blocks on
+# open otherwise); opened after the game starts, below.
 env "PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash" "PS3_VFS_ROOT=$PWD/disc" \
     "STACK_SAMPLER_FLAG=$out/sample.on" "STACK_SAMPLER_OUT=$out/stacks.txt" \
     SDL_AUDIODRIVER=dummy \
@@ -35,6 +49,8 @@ env "PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash" "PS3_VFS_ROOT=$PWD/disc" \
     "$@" \
     timeout --kill-after=5s 1800s "${launcher[@]}" ./port/build/MyGameRecomp "$PWD/game/EBOOT.ELF" > "$out/boot.log" 2>&1 &
 game=$!
+if [ $perf_on -eq 1 ]; then exec 7>"$out/perf.ctl" 8<"$out/perf.ack"; fi
+perf_state=0   # 0 waiting, 1 recording, 2 done
 # The menu clock starts when the game itself prints, not at launch (gdb, or a
 # slow disk, delays the first frame by a varying amount).
 for _ in $(seq 1 180); do
@@ -57,7 +73,7 @@ while kill -0 $game 2>/dev/null; do
             cp "$out/live.ppm" "$out/steps/$(printf %02d $i)_before_${mask}.ppm" 2>/dev/null
             press "$mask" "${hold:-}"; i=$((i+1))
             if [ $i -eq ${#script[@]} ]; then          # vehicle confirmed: the race loads
-                load_start=$(date +%s); : > "$out/sample.on"
+                load_start=$(date +%s); [ "${PROFILE_STACKS:-}" = race ] || : > "$out/sample.on"
             fi
         fi
     elif [ $((now % 15)) -eq 0 ]; then
@@ -66,6 +82,27 @@ while kill -0 $game 2>/dev/null; do
     if [ $load_start -gt 0 ] && [ $load_end -eq 0 ] && grep -q "frame chain: first frame of" "$out/boot.log"; then
         load_end=$(date +%s); rm -f "$out/sample.on"
         echo "race loading: $((load_end - load_start)) s (vehicle confirmed -> first race-sized frame)" > "$out/timing.txt"
+    fi
+    if [ $perf_on -eq 1 ] && [ $load_end -gt 0 ]; then
+        since=$(( $(date +%s) - load_end ))
+        if [ $perf_state -eq 0 ] && [ $since -ge ${PROFILE_PERF_AFTER:-20} ]; then
+            echo enable >&7; read -r -t 5 _ <&8; perf_state=1; perf_t0=$(date +%s)
+            echo "perf: recording from $since s into the race" >> "$out/timing.txt"
+        elif [ $perf_state -eq 1 ] && [ $(( $(date +%s) - perf_t0 )) -ge ${PROFILE_PERF_SECONDS:-20} ]; then
+            echo disable >&7; read -r -t 5 _ <&8; perf_state=2
+            echo "perf: recorded ${PROFILE_PERF_SECONDS:-20} s" >> "$out/timing.txt"
+            status=0; break       # a profile run ends here; no frame capture needed
+        fi
+    fi
+    # PROFILE_STACKS=race: sample stacks from 20 s to 40 s into the race (racing,
+    # after the countdown), then end the run.
+    if [ "${PROFILE_STACKS:-}" = race ] && [ $load_end -gt 0 ]; then
+        since=$(( $(date +%s) - load_end ))
+        if [ $since -ge 20 ] && [ ! -f "$out/sample.on" ] && [ ! -f "$out/sample.done" ]; then
+            : > "$out/sample.on"
+        elif [ $since -ge 40 ] && [ -f "$out/sample.on" ]; then
+            rm -f "$out/sample.on"; : > "$out/sample.done"; sleep 3; status=0; break
+        fi
     fi
     if grep -q "frame chain: frame .* written" "$out/boot.log"; then status=0; break; fi
     if grep -q "frame chain: cannot write" "$out/boot.log"; then break; fi
