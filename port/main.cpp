@@ -525,6 +525,29 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_LWCOND_WAKE", "1", 0);
 #endif
     }
+    /* The scene's MRT target 1 is a 1/16 luminance copy that the title
+     * decodes with x^2 for auto-exposure; the packer's sRGB encode applied
+     * to it inflated the measured luminance and left the race dark and flat
+     * (exposure 0.65 instead of ~2.5). Encode only target 0 (ps3recomp patch
+     * 0023). Back to all targets with PS3RECOMP_FP_SRGB_MRT_MASK=F. */
+    if (!getenv("PS3RECOMP_FP_SRGB_MRT_MASK")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_FP_SRGB_MRT_MASK", "1");
+#else
+        setenv("PS3RECOMP_FP_SRGB_MRT_MASK", "1", 0);
+#endif
+    }
+    /* cellFont pixel sizes are em sizes (libfont is FreeType-based). The race
+     * HUD font kab_plain.ttf has vertical metrics spanning 2.7 em, so sizing by
+     * ascent - descent drew the timer and position digits at 0.37x (ps3recomp
+     * patch 0024). Back to the old rule with PS3RECOMP_FONT_EM_SCALE=0. */
+    if (!getenv("PS3RECOMP_FONT_EM_SCALE")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_FONT_EM_SCALE", "1");
+#else
+        setenv("PS3RECOMP_FONT_EM_SCALE", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

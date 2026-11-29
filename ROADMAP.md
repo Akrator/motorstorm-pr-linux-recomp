@@ -5,6 +5,8 @@ status table in the [README](README.md); the evidence and working log are in [NO
 into `patches/` as changes against ps3recomp, with a regression test each.
 
 ## Rendering
+0. **Match RPCS3's picture (in progress).** Brightness and sky (patch 0023) and the HUD size (patch 0024) are done;
+   next shadows, reflections, model detail and the glow (bloom), which is still missing.
 1. **Higher resolutions, follow-ups.** Decide whether 2× becomes the default; scale point sprites and line widths;
    check 3× and 4× on screen.
 2. **Other tracks, vehicles, weather and time of day.** So far only Kanaloa Bay in daylight has been checked.
@@ -34,5 +36,7 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Race loading time: about 10 s instead of about 100 s (real `sys_lwcond` wake-ups), patch 0020.
 - Quitting (closing the window) no longer hangs, patch 0021.
 - Higher resolutions: `PS3RECOMP_RES_SCALE=2` renders at 2560×1440 internally, patch 0022.
+- Race brightness, contrast and sky (were dark and flat compared with RPCS3), patch 0023.
+- Race HUD size: the timer and position digits were drawn at about 40 %, patch 0024.
 
 Online play is out of scope: the port runs offline.

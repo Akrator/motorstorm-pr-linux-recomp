@@ -26,6 +26,8 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Race motion blur (was a grainy background) | Works | On screen; patch 0016, default on (`PS3RECOMP_FP_HR_ALIAS=0` disables) |
 | Right edge of the race picture (was a dark strip) | Works | On screen; patch 0017, default on (`PS3RECOMP_ENG_SAMPLE_SUBRECT=0` disables) |
 | Exhaust, dust and smoke particles (were black boxes) | Works | On screen; patch 0018 (Vulkan 3D textures), default on (`PS3RECOMP_VK_TEXTURE_3D=0` disables) |
+| Race brightness, contrast and sky (were dark and flat) | Works | On screen and against an RPCS3 reference; patch 0023, default on (`PS3RECOMP_FP_SRGB_MRT_MASK=F` disables) |
+| Race HUD size (timer, position and lap digits were tiny) | Works | On screen and against an RPCS3 reference; patch 0024 (cellFont em sizes), default on (`PS3RECOMP_FONT_EM_SCALE=0` disables) |
 | Texture sharpness | Improved | On screen; patch 0019: the game's LOD bias and 16x anisotropic filtering, default on (`PS3RECOMP_ENG_LOD_BIAS=0`, `PS3RECOMP_VK_ANISO=0` disable) |
 | Ground texture resolution | Improved | Sharper with `PS3RECOMP_RES_SCALE=2` (patch 0022); at the native 1265×711 it still looks low-resolution |
 | Driving a full race to the finish | Untested | Only the start and a few seconds of racing |

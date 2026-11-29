@@ -1,0 +1,121 @@
+diff --git a/libs/font/cellFont.c b/libs/font/cellFont.c
+index 4dbdb9be..a99a359c 100644
+--- a/libs/font/cellFont.c
++++ b/libs/font/cellFont.c
+@@ -185,11 +185,36 @@ static FontSlot* font_get_slot(CellFont* font)
+     return slot;
+ }
+ 
++/* Font units -> pixels for a requested pixel size. libfont is built on
++ * FreeType, whose pixel size is the em square (FT_Set_Pixel_Sizes). The old
++ * rule, stb_truetype's ScaleForPixelHeight, maps ascent - descent instead:
++ * the same for fonts whose vertical metrics span one em, but MotorStorm:
++ * Pacific Rift's HUD font kab_plain.ttf spans 2.7 em (hhea 4246/-1282 at
++ * 2048 units per em), so its race timer and position digits came out at
++ * 0.37x. em_mode selects the em rule (opt-in PS3RECOMP_FONT_EM_SCALE=1). */
++float cellfont_pixel_scale(int units_per_em, int ascent, int descent, float pixels, int em_mode)
++{
++    if (em_mode && units_per_em > 0) return pixels / (float)units_per_em;
++    const int span = ascent - descent;
++    return span > 0 ? pixels / (float)span : 0.0f;
++}
++
++int cellfont_em_scale_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_FONT_EM_SCALE"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
+ #if FONT_HAS_STB
+ static float font_get_stb_scale(FontSlot* slot)
+ {
+     if (!slot->stb_valid) return 0.0f;
+-    return stbtt_ScaleForPixelHeight(&slot->stb_info, slot->scale_y);
++    const stbtt_fontinfo* f = &slot->stb_info;
++    int ascent, descent, gap;
++    stbtt_GetFontVMetrics(f, &ascent, &descent, &gap);
++    const int upem = (f->data[f->head + 18] << 8) | f->data[f->head + 19];
++    return cellfont_pixel_scale(upem, ascent, descent, slot->scale_y, cellfont_em_scale_enabled());
+ }
+ #endif
+ 
+diff --git a/libs/font/cellFont.h b/libs/font/cellFont.h
+index 79922c40..f0525e99 100644
+--- a/libs/font/cellFont.h
++++ b/libs/font/cellFont.h
+@@ -123,6 +123,11 @@ typedef struct CellFontConfig {
+  * Functions
+  * -----------------------------------------------------------------------*/
+ 
++/* Font units -> pixels: the em rule (FreeType pixel sizes) when em_mode,
++ * else ascent - descent (the old stb_truetype rule). */
++float cellfont_pixel_scale(int units_per_em, int ascent, int descent, float pixels, int em_mode);
++int cellfont_em_scale_enabled(void);   /* PS3RECOMP_FONT_EM_SCALE=1 */
++
+ s32 cellFontInit(const CellFontConfig* config);
+ s32 cellFontInitializeWithRevision(u64 revisionFlags, const CellFontConfig* config);
+ s32 cellFontEnd(void);
+diff --git a/libs/font/tests/test_font_em_scale.c b/libs/font/tests/test_font_em_scale.c
+new file mode 100644
+index 00000000..5e64efab
+--- /dev/null
++++ b/libs/font/tests/test_font_em_scale.c
+@@ -0,0 +1,57 @@
++/* cellfont_pixel_scale: the em rule (FreeType pixel sizes) against the old
++ * ascent-descent rule, with synthetic metrics only (no font data):
++ *  - a font whose vertical metrics span one em gives the same scale either way;
++ *  - a font spanning 2.7 em (4246/-1282 at 2048 units, like the HUD font the
++ *    fix is for) is 0.37x under the old rule and full size under the em rule;
++ *  - degenerate metrics give 0 or fall back instead of dividing by zero;
++ *  - the option is off unless PS3RECOMP_FONT_EM_SCALE is set.
++ * Build: cc -std=gnu17 -I include -o test_font_em_scale libs/font/tests/test_font_em_scale.c -lm */
++#include "../cellFont.c"
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active = 0;
++uint32_t g_ww_lo = 0, g_ww_hi = 0;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++int  spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t addr) { (void)addr; }
++void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
++void ppu_fs_host_path(char* out, size_t cap, const char* guest) { snprintf(out, cap, "%s", guest); }
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*))
++{ (void)nid; (void)name; (void)fn; }
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++static int near(float a, float b) { return fabsf(a - b) < 1e-5f * (1.0f + fabsf(b)); }
++
++int main(void)
++{
++    /* One-em span: both rules agree. */
++    T(near(cellfont_pixel_scale(2048, 1638, -410, 24.0f, 0), 24.0f / 2048.0f) &&
++      near(cellfont_pixel_scale(2048, 1638, -410, 24.0f, 1), 24.0f / 2048.0f),
++      "a one-em font scales the same under both rules");
++
++    /* Tall vertical metrics: the old rule shrinks glyphs. */
++    const float old_rule = cellfont_pixel_scale(2048, 4246, -1282, 25.0f, 0);
++    const float em_rule  = cellfont_pixel_scale(2048, 4246, -1282, 25.0f, 1);
++    T(near(old_rule, 25.0f / 5528.0f), "old rule maps ascent - descent to the pixel size");
++    T(near(em_rule, 25.0f / 2048.0f), "em rule maps units per em to the pixel size");
++    T(near(old_rule / em_rule, 2048.0f / 5528.0f), "the old rule is 0.37x for a 2.7-em span");
++    /* A 1000-unit-tall glyph (digit height ~0.49 em) at 25 px. */
++    T(near(1000.0f * em_rule, 12.207031f), "em rule: a 1000-unit digit is 12.2 px at 25 px");
++
++    /* Degenerate metrics. */
++    T(cellfont_pixel_scale(2048, 0, 0, 25.0f, 0) == 0.0f, "old rule with no span is 0");
++    T(near(cellfont_pixel_scale(0, 1638, -410, 24.0f, 1), 24.0f / 2048.0f),
++      "em rule without units per em falls back to the span");
++    T(cellfont_pixel_scale(0, 0, 0, 24.0f, 1) == 0.0f, "no metrics at all give 0");
++
++    /* Off by default. */
++    unsetenv("PS3RECOMP_FONT_EM_SCALE");
++    T(cellfont_em_scale_enabled() == 0, "the em rule is off unless enabled");
++
++    printf("font em scale checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

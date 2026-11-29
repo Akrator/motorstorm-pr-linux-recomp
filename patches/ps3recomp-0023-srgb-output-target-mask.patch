@@ -1,0 +1,163 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index b24cfdec..a2558b5f 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2463,6 +2463,16 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
+         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
+         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
++    /* PS3RECOMP_FP_SRGB_MRT_MASK=<hex>: which MRT targets the packer's sRGB
++     * conversion encodes (default F, all). A title may keep linear data in
++     * the other targets: MotorStorm: Pacific Rift's target 1 is a 1/16
++     * luminance copy it decodes with x^2 for auto-exposure. */
++    static int s_srgb_mrt_mask = -1;
++    if (s_srgb_mrt_mask < 0) {
++        const char* e = getenv("PS3RECOMP_FP_SRGB_MRT_MASK");
++        s_srgb_mrt_mask = (e && *e) ? (int)(strtoul(e, NULL, 16) & 0xFu) : 0xF;
++    }
++    const u32 srgb_mask = srgb_output ? (u32)s_srgb_mrt_mask : 0;
+     const u32 cube_mask = eng_cube_mask();
+     const u32 vol_mask = eng_volume_mask();
+     const u32 vtex_mask = eng_vtex_mask();
+@@ -2542,6 +2552,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
+         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
+         if (srgb_output) key = eng_fnv1a(&srgb_output, sizeof srgb_output, key);
++        if (srgb_output && srgb_mask != 0xFu) key = eng_fnv1a(&srgb_mask, sizeof srgb_mask, key);
+         if (gamma_units) key = eng_fnv1a(gamma_masks, sizeof gamma_masks, key);
+         if (expand_units) key = eng_fnv1a(expand_masks, sizeof expand_masks, key);
+         key = eng_fnv1a(&cube_mask, sizeof cube_mask, key);
+@@ -2612,7 +2623,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+                                                 vol_mask) < 0)
+             fi = -1;
+         if (fi > 0 && srgb_output &&
+-            rsx_fp_apply_srgb_output(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
++            rsx_fp_apply_srgb_output_mask(s_ps_hlsl, sizeof s_ps_hlsl, srgb_mask) < 0)
+             fi = -1;
+         if (fi > 0 && rs->alpha_test_enable &&
+             rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 3078728d..7c055ea0 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -2041,6 +2041,13 @@ int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)
+ }
+ 
+ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
++{
++    return rsx_fp_apply_srgb_output_mask(hlsl, capacity, 0xFu);
++}
++
++/* As above, but only the MRT targets in `mask` (bit t = target t) are
++ * encoded; a single-output program counts as target 0. */
++int rsx_fp_apply_srgb_output_mask(char* hlsl, u32 capacity, u32 mask)
+ {
+     static const char helper[] =
+         "float4 _rsx_srgb_output(float4 v) {\n"
+@@ -2075,14 +2082,15 @@ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
+         for (unsigned t = 0; t < 4; ++t) {
+             char field[64];
+             snprintf(field, sizeof field, "    float4 t%u : SV_TARGET%u;", t, t);
+-            if (!strstr(hlsl, field)) continue;
++            if (!strstr(hlsl, field) || !(mask & (1u << t))) continue;
+             const int added = snprintf(suffix + n, sizeof suffix - (size_t)n,
+                 "    _rsx_color_out.t%u = _rsx_srgb_output(_rsx_color_out.t%u);\n", t, t);
+             if (added < 0 || (size_t)added >= sizeof suffix - (size_t)n) return -1;
+             n += added; ++targets;
+         }
+-        if (!targets) return -1;
++        if (!targets) return mask == 0xFu ? -1 : 0;
+     } else {
++        if (!(mask & 1u)) return 0;   /* nothing to encode */
+         const int added = snprintf(suffix + n, sizeof suffix - (size_t)n,
+             "    _rsx_color_out = _rsx_srgb_output(_rsx_color_out);\n");
+         if (added < 0 || (size_t)added >= sizeof suffix - (size_t)n) return -1;
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index 71689424..443b8bd9 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -212,6 +212,7 @@ int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format);
+  * Returns 1, or -1 without mutation for malformed source/insufficient space.
+  * Apply before alpha-test wrapping; disabled draws should skip this helper. */
+ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity);
++int rsx_fp_apply_srgb_output_mask(char* hlsl, u32 capacity, u32 mask);
+ 
+ /* Gamma metadata is a post-filter/post-remap RGBA lane mask, with formats
+  * validated by rsx_texture_gamma_mask. EXP_TEX overrides gamma per fetch.
+diff --git a/libs/video/tests/test_fp_srgb_mrt_mask.c b/libs/video/tests/test_fp_srgb_mrt_mask.c
+new file mode 100644
+index 00000000..980e582a
+--- /dev/null
++++ b/libs/video/tests/test_fp_srgb_mrt_mask.c
+@@ -0,0 +1,71 @@
++/* rsx_fp_apply_srgb_output_mask: only the MRT targets in the mask are
++ * sRGB-encoded; mask F matches rsx_fp_apply_srgb_output; a single-output
++ * program is target 0; an empty selection leaves the source unchanged.
++ * Synthetic programs only, no guest title data.
++ * Build: cc -std=gnu17 -I include -I libs/video libs/video/tests/test_fp_srgb_mrt_mask.c libs/video/rsx_fp_decompiler.c -lm */
++#include "rsx_fp_decompiler.h"
++#include "rsx_test_programs.h"
++#include <stdio.h>
++#include <string.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++static int encodes(const char* hlsl, unsigned t)
++{
++    char f[96];
++    snprintf(f, sizeof f, "_rsx_color_out.t%u = _rsx_srgb_output(_rsx_color_out.t%u)", t, t);
++    return strstr(hlsl, f) != NULL;
++}
++
++/* Four half-precision exports (H0, H4, H6, H8 = targets 0..3). */
++static int mrt_program(char* hlsl, size_t cap)
++{
++    u8 fp[64];
++    const u32 regs[4] = {0, 4, 6, 8};
++    for (u32 t = 0; t < 4; ++t) rsx_test_fp_instr(fp + t * 16,
++        RSX_TEST_FP_OPC(1) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC_COL0 |
++        RSX_TEST_FP_OUTREG(regs[t]) | (1u << 7) | (t == 3 ? RSX_TEST_FP_END : 0),
++        RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ(t % 4, (t + 1) % 4, (t + 2) % 4, 3));
++    return rsx_fp_decompile_ex(fp, sizeof fp, 0, 0, hlsl, (u32)cap);
++}
++
++int main(void)
++{
++    static char a[65536], b[65536], before[65536];
++
++    T(mrt_program(a, sizeof a) > 0 && mrt_program(b, sizeof b) > 0, "MRT program decompiles");
++    T(rsx_fp_apply_srgb_output(a, sizeof a) == 1 &&
++      rsx_fp_apply_srgb_output_mask(b, sizeof b, 0xFu) == 1 && !strcmp(a, b),
++      "mask F is the same as the unmasked conversion");
++
++    T(mrt_program(a, sizeof a) > 0, "MRT program decompiles again");
++    T(rsx_fp_apply_srgb_output_mask(a, sizeof a, 0x1u) == 1, "mask 1 converts");
++    T(encodes(a, 0) && !encodes(a, 1) && !encodes(a, 2) && !encodes(a, 3),
++      "mask 1 encodes target 0 only");
++
++    T(mrt_program(a, sizeof a) > 0, "MRT program decompiles a third time");
++    T(rsx_fp_apply_srgb_output_mask(a, sizeof a, 0x5u) == 1 &&
++      encodes(a, 0) && !encodes(a, 1) && encodes(a, 2) && !encodes(a, 3),
++      "mask 5 encodes targets 0 and 2");
++
++    T(mrt_program(a, sizeof a) > 0, "MRT program decompiles a fourth time");
++    memcpy(before, a, sizeof a);
++    T(rsx_fp_apply_srgb_output_mask(a, sizeof a, 0x0u) == 0 && !strcmp(before, a),
++      "an empty selection leaves the program unchanged");
++
++    /* Single output: target 0. */
++    u8 one[16];
++    rsx_test_fp_instr(one, RSX_TEST_FP_OPC(1) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC_COL0 |
++        RSX_TEST_FP_OUTREG(0) | RSX_TEST_FP_END, RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ(0, 1, 2, 3));
++    T(rsx_fp_decompile_ex(one, sizeof one, 0, 0, a, sizeof a) > 0, "single-output program decompiles");
++    memcpy(before, a, sizeof a);
++    T(rsx_fp_apply_srgb_output_mask(a, sizeof a, 0x2u) == 0 && !strcmp(before, a),
++      "single output without bit 0 is unchanged");
++    T(rsx_fp_apply_srgb_output_mask(a, sizeof a, 0x1u) == 1 &&
++      strstr(a, "_rsx_color_out = _rsx_srgb_output(_rsx_color_out)"),
++      "single output with bit 0 is encoded");
++
++    printf("fp srgb mrt mask checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

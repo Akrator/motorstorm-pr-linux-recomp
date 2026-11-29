@@ -1046,3 +1046,73 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
     large bold digits on torn-edge plates. This is independent of the resolution scale. Suspect the HUD glyph/quad
     size path (cellFont HLE scale, or sprite sizing).
   - Shadows, reflections and model detail need a closer same-viewpoint comparison.
+
+## Round 8, brightness and sky, iteration 1 (2026-11-29)
+
+- **Observations** (`runs/race-chain-defaults20-oafvBbZs`, defaults, native):
+  - The final composite (`fp EC1909F9FAFF9167`) multiplies by the alpha of the 160×90 bloom target `0x02292B00`
+    (mean 0.87). That alpha is the game's vignette, `1 − saturate(|uv| − 0.5)²` in the bright pass
+    (`fp 02D4E0D36E7BA035`), so it is by design.
+  - The bloom colour is zero everywhere. The bright pass is `max(hdr − 8, 0)`, and the HDR downsample (pass 12,
+    `fp AE397AC498368494`) peaks at 4.4.
+  - The HDR downsample decodes the scene's MRT target 1 (`0x01650000`, the colour ×1/16) as `16·B²`.
+  - The scene shaders (packer on) wrote **both** MRT targets through the sRGB encode.
+  - The adaptation pass (`fp C36C9A30D4C925C2`, 16×16 `0x07EC6D80`) computes exposure ≈ `0.7·(0.3/√L − 1) + 1`.
+    It gave c33 = 0.646.
+  - Linearised luma percentiles suggested RPCS3 runs at about 2× our exposure.
+- **Hypothesis:** the sRGB encode of the luminance copy (target 1) inflates the measured L (`sRGB(x)²·16` > x),
+  so exposure drops.
+- **Opt-in `PS3RECOMP_FP_SRGB_MRT_MASK=<hex>`** (`rsx_draw_engine.c`, `rsx_fp_apply_srgb_output_mask` in
+  `rsx_fp_decompiler.c`, part of the pipeline key when not F):
+  - It selects which MRT targets the packer's sRGB conversion encodes; the default is F, all targets.
+  - Test `libs/video/tests/test_fp_srgb_mrt_mask.c`: **12 checks**.
+  - Existing suites pass: draw engine (3 modes), framebuffer sRGB, frame chain 48, feedback 73, subrect 39.
+- **Result, `runs/race-chain-srgbmask-FvRZcqYf` (`=1`, encode target 0 only):**
+  - c33 = **2.49** (was 0.646).
+  - Display mean RGB **147/139/114**, std **66.4**. RPCS3 `race3.png` has 133/128/100 and std 65.9; the defaults
+    capture had 102/95/74 and std 46.6.
+  - Luma median 140 (RPCS3 142).
+  - The sky is light blue and colours look natural.
+  - The frame is the start-grid camera, not the chase view, so the brightness comparison is indicative.
+  - Bloom is still zero.
+- **Unknowns:**
+  - What the real RSX writes to MRT targets 1–3 with the packer on. A gamma-2 (`sqrt`) encode would make the
+    title's `x²` decode exact and give an exposure between 0.65 and 2.49.
+  - Whether RPCS3 shows bloom in this scene.
+  - Whether the remaining ~10 % excess, slightly lifted shadows (p5 34 vs 18) and bright highlights
+    (p95 241 vs 212) come from the different frames or from the encode choice. A matched chase-view comparison
+    would tell.
+- **Proposal, not done:** make `PS3RECOMP_FP_SRGB_MRT_MASK=1` the runner default after the user's on-screen check.
+
+## Round 8, HUD size, iteration 1 (2026-11-29)
+
+- **Observations** (`runs/race-chain-defaults20-oafvBbZs`, `runs/race-chain-hud-6nEcsh5v`):
+  - The HUD plates have RPCS3's size and position; only the glyphs are ~40 % size.
+  - The HUD vertex program passes screen positions through (`o0.xy = v0.xy`, pipe 103), so the CPU lays the HUD
+    out.
+  - cellVideoOut reports 720p 16:9 correctly.
+  - The text comes from cellFont with the disc fonts `kab_plain.ttf` and `framdcn.ttf`. All 16 imported cellFont
+    NIDs are identified by name hash; none sets a DPI.
+- **Trace** (`PS3_FONT_SCALE_TRACE=<n>`, new diagnostic in `libs/font/cellFont.c`; `runs/race-chain-fonttrace-AGBRjJZo`):
+  - The game requests 13–70 px sizes.
+  - At 25 px, `kab_plain` digits came back 9–11 px tall with a 5.9 px advance.
+- **Cause:**
+  - The HLE scaled with stb_truetype's `ScaleForPixelHeight` (pixel size = ascent − descent).
+  - libfont is FreeType-based, where the pixel size is the em square.
+  - `kab_plain.ttf` has hhea 4246/−1282 at 2048 units per em, a 2.7-em span, so its glyphs came out at 0.37×.
+    `framdcn.ttf` spans 1.13 em, so it was only mildly small.
+- **Opt-in `PS3RECOMP_FONT_EM_SCALE=1`** (`cellfont_pixel_scale` / `cellfont_em_scale_enabled` in `cellFont.c`,
+  used by `font_get_stb_scale` for metrics, layout and rendering alike):
+  - Test `libs/font/tests/test_font_em_scale.c`: **9 checks**, synthetic metrics.
+  - The existing font tests pass.
+- **Result:**
+  - `runs/race-chain-fontem-z5sYBqX6`: digits at 25 px are 24–30 px. The countdown "1" is large and yellow
+    italic.
+  - `runs/race-chain-fontem2-BnHKktaY` (frame later in the race): the timer, Pos./Rd. digits, boost gauge label
+    and the "Zurück zur Strecke" prompt match RPCS3's size and placement (agent visual check against
+    `runs/rpcs3-ref/race3.png`).
+- **Unknowns:**
+  - The torn-edge plate look is close but not checked pixel by pixel.
+  - Whether menus that use `framdcn.ttf` change noticeably; they should grow by about 13 %.
+- **Proposal, not done:** make it the runner default as patch 0024 after the user's on-screen check, including
+  the menus.
