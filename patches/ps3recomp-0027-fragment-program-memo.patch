@@ -1,0 +1,257 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index a2558b5f..a5beed80 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2079,6 +2079,72 @@ static u32 eng_cube_mask(void)
+  * layout and by the pipeline, because they must not disagree: the built-in
+  * program declares all sixteen inputs, so narrowing the layout for it would
+  * leave the pipeline's vertex descriptor short of what the shader reads. */
++/* Opt-in PS3RECOMP_ENG_FP_MEMO=1: per-program results of the fragment-program
++ * scans that ran on every draw -- the size scan, the sampled-unit mask, the
++ * structural hash, and the gamma / sign-expansion unit scans (those keyed on
++ * their per-draw input masks too). About 11 % of the RSX thread in a
++ * MotorStorm: Pacific Rift race, where a few programs serve ~1400 draws a
++ * frame. An entry is trusted only while the guest bytes still equal the copy
++ * it was computed from (memcmp), so a program rewritten in place is scanned
++ * again. Tiled fragment programs are not memoised. The pipeline key mixes the
++ * memoised structural hash in with FNV instead of re-seeding the scan, so keys
++ * differ from the default path but stay deterministic. */
++typedef struct {
++    u32 loc, off, size;
++    u8* bytes;
++    u64 shash;                     /* rsx_fp_structural_hash(..., FNV basis) */
++    u32 tex_units;
++    int g_valid, e_valid;
++    u8  g_in[RSX_DSP_NUM_TEXTURES], e_in[RSX_DSP_NUM_TEXTURES];
++    u32 g_out, e_out;
++} eng_fp_memo;
++static eng_fp_memo s_fpm[64];
++static const eng_fp_memo* s_fpm_cur;    /* the entry eng_guest_programs validated */
++static const u8* s_fpm_cur_uc;          /* ... for this pointer */
++
++static int eng_fp_memo_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_FP_MEMO"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
++static eng_fp_memo* eng_fp_memo_slot(u32 loc, u32 off)
++{
++    return &s_fpm[((off >> 4) ^ (off >> 12) ^ (loc * 0x9E37u)) & 63u];
++}
++
++static const eng_fp_memo* eng_fp_cur(const u8* uc, u32 size)
++{
++    return (s_fpm_cur && s_fpm_cur_uc == uc && s_fpm_cur->size == size) ? s_fpm_cur : NULL;
++}
++static u32 eng_fp_texture_units(const u8* uc, u32 size)
++{
++    const eng_fp_memo* m = eng_fp_cur(uc, size);
++    return m ? m->tex_units : rsx_fp_texture_units(uc, size);
++}
++static u64 eng_fp_shash(const u8* uc, u32 size)
++{
++    const eng_fp_memo* m = eng_fp_cur(uc, size);
++    return m ? m->shash : rsx_fp_structural_hash(uc, size, 1469598103934665603ull);
++}
++static u32 eng_fp_gamma_units(const u8* uc, u32 size, const u8 masks[RSX_DSP_NUM_TEXTURES])
++{
++    eng_fp_memo* m = (eng_fp_memo*)eng_fp_cur(uc, size);
++    if (m && m->g_valid && !memcmp(m->g_in, masks, sizeof m->g_in)) return m->g_out;
++    const u32 r = rsx_fp_texture_gamma_units(uc, size, masks);
++    if (m) { memcpy(m->g_in, masks, sizeof m->g_in); m->g_out = r; m->g_valid = 1; }
++    return r;
++}
++static u32 eng_fp_expand_units(const u8* uc, u32 size, const u8 masks[RSX_DSP_NUM_TEXTURES])
++{
++    eng_fp_memo* m = (eng_fp_memo*)eng_fp_cur(uc, size);
++    if (m && m->e_valid && !memcmp(m->e_in, masks, sizeof m->e_in)) return m->e_out;
++    const u32 r = rsx_fp_texture_expand_units(uc, size, masks);
++    if (m) { memcpy(m->e_in, masks, sizeof m->e_in); m->e_out = r; m->e_valid = 1; }
++    return r;
++}
++
+ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
+                               const u8** out_fp, u32* out_fp_size)
+ {
+@@ -2103,9 +2169,32 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
+         /* in tiled main memory: as far as the size scan may look, detiled */
+         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
+         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
+-        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
+-        if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+-        if (!fp_uc) fp_size = 0;
++        s_fpm_cur = NULL; s_fpm_cur_uc = NULL;
++        eng_fp_memo* fm = (!fp_tiled && fp_uc && eng_fp_memo_on()) ? eng_fp_memo_slot(fp_loc, fp_off) : NULL;
++        const u8* known = (fm && fm->bytes && fm->loc == fp_loc && fm->off == fp_off)
++                        ? eng_guest_ptr(NULL, fp_loc, fp_off, fm->size) : NULL;
++        if (known && !memcmp(known, fm->bytes, fm->size)) {
++            /* The same bytes end the program at the same place. */
++            fp_uc = known; fp_size = fm->size;
++            s_fpm_cur = fm; s_fpm_cur_uc = fp_uc;
++        } else {
++            fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
++            if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
++            if (!fp_uc) fp_size = 0;
++            if (fm && fp_uc && fp_size) {
++                u8* copy = (u8*)realloc(fm->bytes, fp_size);
++                if (copy) {
++                    memcpy(copy, fp_uc, fp_size);
++                    fm->bytes = copy; fm->loc = fp_loc; fm->off = fp_off; fm->size = fp_size;
++                    fm->shash = rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull);
++                    fm->tex_units = rsx_fp_texture_units(fp_uc, fp_size);
++                    fm->g_valid = fm->e_valid = 0;
++                    s_fpm_cur = fm; s_fpm_cur_uc = fp_uc;
++                } else {
++                    free(fm->bytes); fm->bytes = NULL;
++                }
++            }
++        }
+     }
+ 
+     if (out_vp) *out_vp = vp_uc;
+@@ -2298,7 +2387,7 @@ static u32 eng_user_clip_key(void)
+ static u64 eng_fp_debug_hash(const u8* fp_uc, u32 fp_size)
+ {
+     return fp_uc && fp_size
+-        ? rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull) : 0;
++        ? eng_fp_shash(fp_uc, fp_size) : 0;
+ }
+ 
+ /* The depth-bounds test (SET_DEPTH_BOUNDS_TEST_ENABLE 0x0380, MIN 0x0384,
+@@ -2411,7 +2500,7 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
+     if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size)) return;
+     /* A unit the program neither samples nor has declared as a cube or a
+      * volume (rsx_fp_apply_depth_bounds reads it as a Texture2D). */
+-    const u32 busy = rsx_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
++    const u32 busy = eng_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
+     int unit = -1;
+     for (int u = RSX_BE_MAX_TEXTURES - 1; u >= 0 && unit < 0; u--)
+         if (!((busy >> u) & 1u)) unit = u;
+@@ -2485,7 +2574,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+ 
+     rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
+     u32 shadow_mask = 0;
+-    const u32 sampled_units = fixed ? 0 : rsx_fp_texture_units(fp_uc, fp_size);
++    const u32 sampled_units = fixed ? 0 : eng_fp_texture_units(fp_uc, fp_size);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         if (!(sampled_units & (1u << u))) continue;
+         rsx_dsp_texture t;
+@@ -2499,7 +2588,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         rsx_dsp_texture t; eng_get_texture(u, &t);
+         if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+-    const u32 gamma_units = fixed ? 0 : rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma_masks);
++    const u32 gamma_units = fixed ? 0 : eng_fp_gamma_units(fp_uc, fp_size, gamma_masks);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
+         if (!(gamma_units & (1u << u))) gamma_masks[u] = 0;
+     /* Texture sign expansion: SET_TEXTURE_ADDRESS's UNSIGNED_REMAP_BIASED
+@@ -2510,7 +2599,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         rsx_dsp_texture t; eng_get_texture(u, &t);
+         if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+-    const u32 expand_units = fixed ? 0 : rsx_fp_texture_expand_units(fp_uc, fp_size, expand_masks);
++    const u32 expand_units = fixed ? 0 : eng_fp_expand_units(fp_uc, fp_size, expand_masks);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
+         if (!(expand_units & (1u << u))) expand_masks[u] = 0;
+ 
+@@ -2547,7 +2636,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     } else {
+         key = eng_vp_hash(vp_uc, vp_instrs * 16u, key);
+         if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
+-        key = rsx_fp_structural_hash(fp_uc, fp_size, key);
++        if (eng_fp_cur(fp_uc, fp_size)) {
++            const u64 fh = eng_fp_shash(fp_uc, fp_size);
++            key = eng_fnv1a(&fh, sizeof fh, key);
++        } else {
++            key = rsx_fp_structural_hash(fp_uc, fp_size, key);
++        }
+         if (!key) return 0;
+         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
+         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
+diff --git a/libs/video/tests/test_fp_memo.c b/libs/video/tests/test_fp_memo.c
+new file mode 100644
+index 00000000..8f54ac9a
+--- /dev/null
++++ b/libs/video/tests/test_fp_memo.c
+@@ -0,0 +1,79 @@
++/* PS3RECOMP_ENG_FP_MEMO=1: the engine remembers per-program scan results
++ * (size, sampled units, structural hash) but trusts them only while the
++ * guest bytes are unchanged:
++ *  - repeat draws of one program build one pipeline;
++ *  - a program rewritten in place at the same address builds a new one;
++ *  - restoring the original bytes finds the first pipeline again.
++ * Synthetic programs and a stub backend; no guest title data. */
++#define main existing_engine_test_main
++#include "test_rsx_draw_engine.c"
++#undef main
++#include "rsx_test_programs.h"
++
++#define FPM_OFFSET 0x00060000u
++
++static void load_vp(void)
++{
++    u8 vp[32];
++    rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++    rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++    m(0x1E9C, 0);
++    for (u32 i = 0; i < 8; ++i) { u32 x; memcpy(&x, vp + i * 4, 4); m(0xB80 + i * 4, x); }
++    m(0x1EA0, 0);
++}
++
++/* One MOV to the colour output from `input` (COL0 or COL1). */
++static void write_fp(u32 insrc)
++{
++    rsx_test_fp_instr(vm_base + FPM_OFFSET,
++        RSX_TEST_FP_OPC(1) | RSX_TEST_FP_MASK_XYZW | insrc | RSX_TEST_FP_END | (1u << 7),
++        RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_ENG_FP_MEMO", "1", 1);
++    vm_base = (u8*)calloc(1, GUEST_BYTES);
++    if (!vm_base) { printf("[FAIL] guest memory\n"); return 1; }
++    ppu_vm_size = GUEST_BYTES;
++    for (u32 i = 0; i < 3 * 4; i++) {
++        u8* q = vm_base + VTX_OFFSET + i * 4;
++        q[0] = 0x3F; q[1] = 0x80; q[2] = 0; q[3] = 0;
++    }
++    printf("-- fragment program memo\n");
++    engine_up();
++    load_vp();
++    write_fp(RSX_TEST_FP_INSRC_COL0);
++    m(0x08E4, FPM_OFFSET | 2u);   /* SHADER_PROGRAM, main memory */
++    m(0x1D60, 0);
++
++    draw_triangle();
++    const int built = stub.n_pipeline_create;
++    const u32 first = stub.bound_pipeline;
++    CHECK(built >= 1 && first, "the first draw builds a pipeline");
++    draw_triangle();
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == built && stub.bound_pipeline == first,
++          "repeat draws of the same program reuse it (%d builds)", stub.n_pipeline_create);
++
++    /* Rewritten in place: same address, different source register. */
++    write_fp(RSX_TEST_FP_INSRC(2));   /* COL1 */
++    draw_triangle();
++    const u32 second = stub.bound_pipeline;
++    CHECK(stub.n_pipeline_create == built + 1 && second != first,
++          "a program rewritten in place builds a new pipeline (%d builds)", stub.n_pipeline_create);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == built + 1 && stub.bound_pipeline == second,
++          "and the rewritten program is then reused");
++
++    /* Back to the original bytes: the first pipeline, from the cache. */
++    write_fp(RSX_TEST_FP_INSRC_COL0);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == built + 1 && stub.bound_pipeline == first,
++          "restoring the original bytes finds the first pipeline");
++
++    engine_down();
++    printf("fragment program memo: %d failures\n", g_failures);
++    free(vm_base);
++    return g_failures ? 1 : 0;
++}

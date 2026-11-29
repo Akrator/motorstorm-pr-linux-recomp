@@ -1,0 +1,455 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4e05e470..c11057fb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1049,6 +1049,35 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_rp_merge PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Depth read as A8R8G8B8 on the GPU (PS3RECOMP_VK_DEPTH_AS_COLOR).
++            add_executable(test_vulkan_depth_as_color
++                libs/video/tests/test_vulkan_depth_as_color.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_depth_as_color.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_depth_as_color PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_depth_as_color PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_depth_as_color PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_depth_as_color PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_depth_as_color PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1074,6 +1103,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_rp_merge PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_depth_as_color PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_depth_as_color PROPERTIES LINKER_LANGUAGE CXX)
+         endif()
+     endif()
+ endif()
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 3e5e7b5a..8a0ae7ad 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2505,6 +2505,8 @@ typedef struct vk_eng_obj {
+     u8       snapshot;               /* COLOR: a feedback copy, never a target */
+     u32      mips;                   /* TEXTURE: levels the image was created with */
+     u32      rs;                     /* COLOR/DEPTH: PS3RECOMP_RES_SCALE factor of this image (0 = 1) */
++    u32      depth_copy;             /* DEPTH: depth_as_color's own R32F copy (not the snapshot) */
++    u8       conv;                   /* COLOR: a depth_as_color result; the engine frees it with texture_release */
+ } vk_eng_obj;
+ 
+ static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+@@ -2730,6 +2732,11 @@ static void vk_eng_release(void* user, u32 handle)
+         s_eobj[handle].surface = 0;
+         if (vk_eng_get(snap, VK_ENG_TEXTURE)) vk_eng_release(user, snap);
+     }
++    if (s_eobj[handle].kind == VK_ENG_DEPTH && s_eobj[handle].depth_copy) {
++        const u32 copy = s_eobj[handle].depth_copy;
++        s_eobj[handle].depth_copy = 0;
++        if (vk_eng_get(copy, VK_ENG_TEXTURE)) vk_eng_release(user, copy);
++    }
+     if (s_eobj[handle].kind == VK_ENG_COLOR && s_eobj[handle].snapshot) {
+         /* Never an attachment, so no framebuffer names it; the image goes
+          * back to the pool for the next feedback draw. */
+@@ -2755,7 +2762,8 @@ static int vk_eng_release_kind_ok(u32 handle, int want_color, int want_depth)
+     if (!handle || handle >= VK_ENG_MAX_OBJ) return 1;
+     const vk_eng_obj* o = &s_eobj[handle];
+     if (o->kind == VK_ENG_FREE) return 1;
+-    const int color = o->kind == VK_ENG_COLOR && !o->snapshot, depth = o->kind == VK_ENG_DEPTH;
++    /* A depth_as_color result is a colour image the engine owns as a texture. */
++    const int color = o->kind == VK_ENG_COLOR && !o->snapshot && !o->conv, depth = o->kind == VK_ENG_DEPTH;
+     const int ok = want_color ? color : want_depth ? depth : (!color && !depth);
+     if (!ok) {
+         static u32 logs;
+@@ -3678,7 +3686,11 @@ static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 x, u32 y, u32
+  * Each depth target keeps ONE snapshot texture (its handle in `surface`),
+  * refilled on every request, so nothing accumulates however often the engine
+  * invalidates and asks again; it goes when the depth target goes. */
+-static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
++/* Copy a depth target's top-left w x h (guest size) into an R32F texture kept
++ * in *keep (re-created when the size changes), in command order. The snapshot
++ * keeps its texture in the depth object's `surface`; depth_as_color uses its
++ * own `depth_copy`, so neither overwrites what the other handed out. */
++static u32 vk_eng_depth_copy(void* user, u32 depth, u32 w, u32 h, int keep_copy)
+ {
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z) return 0;
+@@ -3694,11 +3706,11 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
+ 
+-    u32 snap = z->surface;
++    u32 snap = keep_copy ? z->depth_copy : z->surface;
+     vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
+     if (!t || t->w != w || t->h != h) {
+         if (t) vk_eng_release(user, snap);
+-        z->surface = 0;
++        if (keep_copy) z->depth_copy = 0; else z->surface = 0;
+         snap = vk_eng_alloc();
+         if (!snap) return 0;
+         t = &s_eobj[snap];
+@@ -3709,7 +3721,7 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+         }
+         t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h;
+         z = vk_eng_get(depth, VK_ENG_DEPTH);          /* same slot; reload for clarity */
+-        z->surface = snap;
++        if (keep_copy) z->depth_copy = snap; else z->surface = snap;
+         if (vk_begin()) return 0;
+         vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+         if (vk_submit_and_wait()) return 0;
+@@ -3757,6 +3769,11 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+     }
+     return rc ? 0 : snap;
+ }
++
++static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
++{
++    return vk_eng_depth_copy(user, depth, w, h, 0);
++}
+ /* The depth aspect of a D32_SFLOAT target copies out as 32-bit floats, which
+  * is what the engine asks for; other depth formats report failure. */
+ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+@@ -4936,6 +4953,109 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+ }
+ 
++/* Opt-in PS3RECOMP_VK_DEPTH_AS_COLOR=1: rsx_draw_backend.depth_as_color for
++ * an A8R8G8B8 read of a Z24S8 zeta, on the GPU. Without it the engine stored
++ * the whole depth target into guest memory to decode it as a texture: a
++ * submit-and-wait, a readback and a CPU conversion of the scene depth (2560x720)
++ * about twice a frame in a MotorStorm: Pacific Rift race.
++ * The depth is snapshotted into R32F in command order (vk_eng_depth_snapshot),
++ * then one full-target draw through the engine's own pipeline path packs it:
++ * R = bits 15..8, G = bits 7..0, B = 0, A = bits 23..16 of round(d * 0xFFFFFF).
++ * The rounding is done on the float's bits in 2 x 32-bit integer arithmetic,
++ * which equals the CPU path's (double)d * 16777215.0 + 0.5 truncated: that
++ * product of a 24-bit mantissa and a 24-bit constant is exact in a double.
++ * The backend's bound state is saved and restored around the draw. Any other
++ * format, or any failure, returns 0 and the engine keeps the guest-memory path. */
++static const char kVkDepthColorVS[] =
++    "struct VSIn { float4 a0 : ATTR0; };\n"
++    "struct VSOut { float4 pos : SV_Position; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); return o; }\n";
++static const char kVkDepthColorPS[] =
++    "Texture2D rsx_tex[16] : register(t0);\n"
++    "SamplerState rsx_samp[16] : register(s0);\n"
++    "struct VSOut { float4 pos : SV_Position; };\n"
++    "uint depth24(float d) {\n"
++    "    if (!(d > 0.0)) return 0u;\n"
++    "    if (d >= 1.0) return 0xFFFFFFu;\n"
++    "    uint b = asuint(d);\n"
++    "    uint e = (b >> 23) & 255u;\n"
++    "    if (e == 0u) return 0u;\n"
++    "    uint m = (b & 0x7FFFFFu) | 0x800000u;\n"
++    "    uint s = 150u - e;\n"                       /* d = m / 2^s, s >= 24 */
++    "    if (s > 49u) return 0u;\n"                  /* x < 0.5 */
++    "    uint lo = m << 24; uint hi = m >> 8;\n"     /* m * 2^24 */
++    "    uint bw = lo < m ? 1u : 0u; lo = lo - m; hi = hi - bw;\n"   /* - m */
++    "    uint hs = s - 1u;\n"                        /* + 2^(s-1): round half up */
++    "    uint alo = hs < 32u ? (1u << hs) : 0u; uint ahi = hs >= 32u ? (1u << (hs - 32u)) : 0u;\n"
++    "    uint nlo = lo + alo; uint c = nlo < lo ? 1u : 0u; uint nhi = hi + ahi + c;\n"
++    "    uint v = s >= 32u ? (nhi >> (s - 32u)) : ((nlo >> s) | (nhi << (32u - s)));\n"
++    "    return v & 0xFFFFFFu;\n"
++    "}\n"
++    "float4 main(VSOut i) : SV_Target0 {\n"
++    "    float d = rsx_tex[0].Load(int3(int2(i.pos.xy), 0)).r;\n"
++    "    uint v = depth24(d);\n"
++    "    return float4(float((v >> 8) & 255u), float(v & 255u), 0.0, float((v >> 16) & 255u)) / 255.0;\n"
++    "}\n";
++
++static int vk_depth_as_color_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_VK_DEPTH_AS_COLOR"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
++static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
++{
++    static u32 pipe;
++    static int failed;
++    if (!vk_depth_as_color_on() || failed || rsx_fmt != RSX_TEX_FMT_A8R8G8B8 || !w || !h) return 0;
++    if (!vk_eng_get(depth, VK_ENG_DEPTH)) return 0;
++    if (!pipe) {
++        rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
++        rs.color_mask = 0xFFFFFFFFu;
++        rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
++        lp.mask = 1; lp.stride = 16; lp.count = 1;
++        pipe = vk_eng_pipeline_create(user, kVkDepthColorVS, kVkDepthColorPS, &rs, &lp, 16,
++                                      RSX_BE_FMT_R8G8B8A8, 1);
++        if (!pipe) { failed = 1; VK_LOG("engine: depth-as-colour pipeline failed; keeping the guest path\n"); return 0; }
++    }
++    const u32 snap = vk_eng_depth_copy(user, depth, w, h, 1);
++    if (!snap) return 0;
++    const u32 dst = vk_eng_color_target_create(user, RSX_BE_FMT_R8G8B8A8, w, h, NULL, 0);
++    if (!dst) return 0;
++    s_eobj[dst].conv = 1;   /* released through texture_release, like Metal's texture */
++
++    /* Draw with our own bindings, then put the engine's back. Only the bound
++     * state is saved: s_e2 also owns resources this draw may create or replace
++     * (the framebuffer cache, the index buffer, dummy views), and restoring an
++     * old copy of those handed a destroyed object to the next draw. */
++    const __typeof__(s_eng_bound) saved_bound = s_eng_bound;
++    const u32 saved_pipe = s_e2.pipeline, saved_mask = s_e2.tex_mask;
++    u32 saved_tex[RSX_BE_MAX_TEXTURES]; memcpy(saved_tex, s_e2.tex, sizeof saved_tex);
++    rsx_be_sampler_desc saved_samp[RSX_BE_MAX_TEXTURES]; memcpy(saved_samp, s_e2.samp, sizeof saved_samp);
++    float saved_vp[4]; memcpy(saved_vp, s_e2.vp, sizeof saved_vp);
++    u32 saved_sc[4]; memcpy(saved_sc, s_e2.sc, sizeof saved_sc);
++    const int saved_have_vp = s_e2.have_vp, saved_have_sc = s_e2.have_sc;
++    static const float quad[6 * 4] = { -1,-1,0,1,  1,-1,0,1, -1,1,0,1,  1,-1,0,1,  1,1,0,1, -1,1,0,1 };
++    rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES]; memset(samp, 0, sizeof samp);
++    u32 tex[RSX_BE_MAX_TEXTURES] = { 0 };
++    tex[0] = snap;
++    vk_eng_bind_targets(user, &dst, 1, 0);
++    vk_eng_bind_pipeline(user, pipe);
++    vk_eng_bind_textures(user, tex, samp, 1u);
++    vk_eng_set_viewport(user, 0, 0, (float)w, (float)h);
++    vk_eng_set_scissor(user, 0, 0, w, h);
++    vk_eng_draw(user, RSX_TOPOLOGY_TRIANGLES, quad, 6, 16, NULL, 0);
++    s_eng_bound = saved_bound;
++    s_e2.pipeline = saved_pipe; s_e2.tex_mask = saved_mask;
++    memcpy(s_e2.tex, saved_tex, sizeof saved_tex);
++    memcpy(s_e2.samp, saved_samp, sizeof saved_samp);
++    memcpy(s_e2.vp, saved_vp, sizeof saved_vp);
++    memcpy(s_e2.sc, saved_sc, sizeof saved_sc);
++    s_e2.have_vp = saved_have_vp; s_e2.have_sc = saved_have_sc;
++    return dst;
++}
++
+ static rsx_draw_backend s_vk_engine_backend = {
+     .user                 = NULL,
+     .init                 = vk_eng_init,
+@@ -4947,6 +5067,7 @@ static rsx_draw_backend s_vk_engine_backend = {
+     .color_target_create  = vk_eng_color_target_create,
+     .color_target_release = vk_eng_color_target_release,
+     .surface_view         = vk_eng_surface_view,
++    .depth_as_color       = vk_eng_depth_as_color,
+     .depth_target_create  = vk_eng_depth_target_create,
+     .depth_target_release = vk_eng_depth_target_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
+diff --git a/libs/video/tests/test_vulkan_depth_as_color.c b/libs/video/tests/test_vulkan_depth_as_color.c
+new file mode 100644
+index 00000000..c8b65054
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_depth_as_color.c
+@@ -0,0 +1,196 @@
++/* Vulkan depth_as_color (PS3RECOMP_VK_DEPTH_AS_COLOR=1): an A8R8G8B8 read of a
++ * Z24S8 zeta, made on the GPU, gives exactly the bytes the guest-memory path
++ * gives: R = bits 15..8, G = bits 7..0, B = 0, A = bits 23..16 of
++ * round(d * 0xFFFFFF), for depths cleared to 0, 1, 1/2, 1/3, values next to 1,
++ * tiny ones and the floats nearest rounding halves. Other formats return 0.
++ * Needs a Vulkan device (lavapipe in CI); skips without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++#include <math.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, ...) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++enum { W = 16, H = 8 };
++
++/* The guest-memory path's value (eng_zdepth_to_guest). */
++static u32 cpu_depth24(float d)
++{
++    d = d > 0.0f ? d : 0.0f;
++    d = d < 1.0f ? d : 1.0f;
++    return (u32)((double)d * 16777215.0 + 0.5);
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    setenv("VK_DRAW_BATCH", "1", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    setenv("PS3RECOMP_VK_DEPTH_AS_COLOR", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "depth as colour synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    const u32 z = vk_eng_depth_target_create(NULL, W, H);
++    CHECK(z, "a depth target");
++    if (!z) { printf("depth as colour checks=%d failures=%d\n", checks, failures); return 1; }
++    CHECK(vk_eng_depth_as_color(NULL, z, W, H, RSX_TEX_FMT_DEPTH16) == 0, "DEPTH16 is not handled here");
++
++    float vals[32]; int n = 0;
++    vals[n++] = 0.0f; vals[n++] = 1.0f; vals[n++] = 0.5f; vals[n++] = 1.0f / 3.0f;
++    vals[n++] = nextafterf(1.0f, 0.0f); vals[n++] = 0.999999f; vals[n++] = 1e-8f; vals[n++] = 3e-8f;
++    vals[n++] = 0.123456789f; vals[n++] = 0.75f; vals[n++] = 0.9876543f;
++    /* Next to rounding halves: (k + 0.5) / 0xFFFFFF and its float neighbours. */
++    const u32 ks[] = { 1u, 255u, 65535u, 8388607u, 12345678u, 16777214u };
++    for (u32 i = 0; i < sizeof ks / sizeof ks[0] && n + 3 <= 32; i++) {
++        const float h = (float)(((double)ks[i] + 0.5) / 16777215.0);
++        vals[n++] = h; vals[n++] = nextafterf(h, 0.0f); vals[n++] = nextafterf(h, 2.0f);
++    }
++    static u8 out[W * H * 4];
++    for (int i = 0; i < n; i++) {
++        vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH, vals[i], 0);
++        const u32 c = vk_eng_depth_as_color(NULL, z, W, H, RSX_TEX_FMT_A8R8G8B8);
++        CHECK(c, "depth %.9g: a colour texture", vals[i]);
++        if (!c) continue;
++        vk_eng_submit_and_wait(NULL, 0);
++        vk_eng_readback(NULL, c, 0, 0, W, H, out, W * 4);
++        /* What a cleared D32 holds is the float the clear stored. */
++        const u32 v = cpu_depth24(vals[i]);
++        int ok = 1;
++        for (u32 p = 0; p < W * H; p++) {
++            const u8* q = out + p * 4;
++            ok &= q[0] == ((v >> 8) & 255u) && q[1] == (v & 255u) && q[2] == 0 && q[3] == (v >> 16);
++        }
++        CHECK(ok, "depth %.9g: bytes %02X %02X %02X %02X, want R=%02X G=%02X B=00 A=%02X",
++              vals[i], out[0], out[1], out[2], out[3], (v >> 8) & 255u, v & 255u, v >> 16);
++        vk_eng_release(NULL, c);
++    }
++    /* The engine's own draw state survives a conversion in between: bound
++     * target, pipeline, viewport, and the backend's resources (framebuffer
++     * cache, index buffer) the next draw uses. */
++    {
++        static const char* VS =
++            "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++            "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++            "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++        static const char* PS =
++            "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++            "float4 main(VSOut i) : SV_Target0 { return i.col; }\n";
++        rsx_be_render_state rs; memset(&rs, 0, sizeof rs); rs.color_mask = 0xFFFFFFFFu;
++        rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp); lp.mask = 3; lp.stride = 32; lp.count = 2;
++        const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++        const u32 rt = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++        static float v[6 * 8];
++        static const float pq[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++        for (int i = 0; i < 6; i++) {
++            v[i*8] = pq[i][0]; v[i*8+1] = pq[i][1]; v[i*8+2] = 0; v[i*8+3] = 1;
++            v[i*8+4] = 0; v[i*8+5] = 1; v[i*8+6] = 0; v[i*8+7] = 1;      /* green */
++        }
++        const float black[4] = { 0, 0, 0, 1 };
++        CHECK(pipe && rt, "engine pipeline and target");
++        if (pipe && rt) {
++            vk_eng_clear_color(NULL, rt, black);
++            vk_eng_bind_targets(NULL, &rt, 1, z);
++            vk_eng_bind_pipeline(NULL, pipe);
++            vk_eng_set_viewport(NULL, 0, 0, W / 2, H);
++            vk_eng_set_scissor(NULL, 0, 0, W, H);
++            vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++            vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH, 0.25f, 0);
++            const u32 c = vk_eng_depth_as_color(NULL, z, W, H, RSX_TEX_FMT_A8R8G8B8);
++            CHECK(c, "a conversion between two engine draws");
++            for (int i = 0; i < 6; i++) { v[i*8+4] = 0; v[i*8+5] = 0; v[i*8+6] = 1; }   /* blue */
++            vk_eng_set_viewport(NULL, W / 2, 0, W / 2, H);   /* right half; nothing rebound */
++            vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++            vk_eng_submit_and_wait(NULL, 0);
++            vk_eng_readback(NULL, rt, 0, 0, W, H, out, W * 4);
++            int ok = 1;
++            for (u32 y = 0; y < H; y++)
++                for (u32 x = 0; x < W; x++) {
++                    const u8* q = out + (y * W + x) * 4;
++                    ok &= x < W / 2 ? (q[0] == 0 && q[1] == 255 && q[2] == 0)
++                                    : (q[0] == 0 && q[1] == 0 && q[2] == 255);
++                }
++            CHECK(ok, "the engine's next draw lands in its own target with its own pipeline and viewport");
++            if (c) {
++                vk_eng_readback(NULL, c, 0, 0, W, H, out, W * 4);
++                const u32 want = cpu_depth24(0.25f);
++                CHECK(out[3] == (want >> 16) && out[0] == ((want >> 8) & 255u), "and the conversion is right");
++                vk_eng_release(NULL, c);
++            }
++        }
++    }
++    /* The engine's own depth snapshot is not disturbed: a conversion of the
++     * same zeta at another size neither releases the snapshot nor overwrites
++     * the depth it holds (it used to share the snapshot's texture). */
++    {
++        vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH, 0.5f, 0);
++        const u32 snap = vk_eng_depth_snapshot(NULL, z, W, H);
++        CHECK(snap, "an engine snapshot");
++        vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH, 0.125f, 0);
++        const u32 c = vk_eng_depth_as_color(NULL, z, W / 2, H / 2, RSX_TEX_FMT_A8R8G8B8);
++        CHECK(c && c != snap, "a conversion at another size");
++        vk_eng_submit_and_wait(NULL, 0);
++        CHECK(vk_eng_get(snap, VK_ENG_TEXTURE) != NULL, "the snapshot handle is still alive");
++        /* Its contents: read through a colour conversion of the snapshot is not
++         * available, so read the R32F image back directly. */
++        vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
++        if (t) {
++            static float px[W * H];
++            vk_buffer* st = vk_stage_get(&s_rb_stage, (VkDeviceSize)W * H * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++            if (st && !vk_begin()) {
++                vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++                VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                                        .imageExtent = { W, H, 1 } };
++                pvkCmdCopyImageToBuffer(s_vk.cmd, t->im.img, VK_IMAGE_LAYOUT_GENERAL, st->buf, 1, &r);
++                vk_submit_and_wait();
++                memcpy(px, st->ptr, sizeof px);
++                int ok = 1;
++                for (u32 i = 0; i < W * H; i++) ok &= px[i] == 0.5f;
++                CHECK(ok, "the snapshot still holds the depth it was taken with (%g, want 0.5)", px[0]);
++            }
++        }
++        if (c) {
++            vk_eng_readback(NULL, c, 0, 0, W / 2, H / 2, out, (W / 2) * 4);
++            const u32 want = cpu_depth24(0.125f);
++            CHECK(out[3] == (want >> 16) && out[0] == ((want >> 8) & 255u) && out[1] == (want & 255u),
++                  "and the conversion shows the newer depth");
++            vk_eng_release(NULL, c);
++        }
++    }
++    /* The engine replaces a conversion with the next one and frees the old
++     * through texture_release: thousands of them must not fill the object
++     * table (they did, until texture_release took a conversion's colour image). */
++    {
++        u32 used0 = 0;
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) used0 += s_eobj[i].kind != VK_ENG_FREE;
++        u32 prev = 0; int made = 0;
++        for (int i = 0; i < 3 * VK_ENG_MAX_OBJ; i++) {
++            const u32 c = vk_eng_depth_as_color(NULL, z, W, H, RSX_TEX_FMT_A8R8G8B8);
++            if (c) made++;
++            if (prev) vk_eng_texture_release(NULL, prev);
++            prev = c;
++            if ((i & 255) == 255) vk_eng_submit_and_wait(NULL, 0);
++        }
++        if (prev) vk_eng_texture_release(NULL, prev);
++        vk_eng_submit_and_wait(NULL, 0);
++        u32 used1 = 0;
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) used1 += s_eobj[i].kind != VK_ENG_FREE;
++        CHECK(made == 3 * VK_ENG_MAX_OBJ, "every conversion succeeded (%d of %d)", made, 3 * VK_ENG_MAX_OBJ);
++        CHECK(used1 <= used0 + 2, "released conversions do not pile up (%u objects, was %u)", used1, used0);
++    }
++    printf("depth as colour checks=%d failures=%d (%d depths)\n", checks, failures, n);
++    return failures ? 1 : 0;
++}

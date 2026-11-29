@@ -1183,3 +1183,149 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - Make the flush asynchronous: double-buffer the batch rings and command buffers, wait only when they are
     reused or when the guest needs bytes.
   - Find why texture binds submit.
+
+### Performance iteration 3 (2026-11-29): where the RSX thread's time goes after merging
+
+- **Stack samples** (`runs/race-chain-stacksmerge-XQUl9zu1`, racing 15–21 fps):
+  - The main thread polls the GCM REF word in 17/38 samples (was 31).
+  - The RSX thread is mostly CPU-busy now (texture binds, vertex fetch, draw recording), and idle in the frame
+    clock in 5/38.
+- **CPU profile of the RSX thread** (`runs/race-chain-perfmerge-1ZlsvOqe`; it is now the busiest thread, ~74 % of a
+  core):
+
+  | Stage | Share |
+  |---|---|
+  | Vertex fetch and remap | 23 % |
+  | Texture decode, bind and hash | 23 % |
+  | libc (memcpy) | 14 % |
+  | FIFO and method dispatch | 11 % |
+  | Shader and pipeline lookup | 11 % |
+  | Vulkan driver | 5 % |
+  | Depth readbacks | 4 % |
+
+- **Texture cache counters** (new diagnostic `RSX_ENGINE_TEX_STATS=1` in `rsx_draw_engine.c`;
+  `runs/race-chain-texstats-JVLumxHO`), per frame while racing:
+  - 9,000–13,000 binds, all cache hits except ~3 re-uploads after a content change.
+  - 0 new entries and **0 evictions**; the cache holds 481/1024.
+  - A larger cache (`RSX_DRAW_ENGINE_TEXTURE_CACHE`, with `VK_ENG_MAX_OBJ` raised alongside) would not help.
+- **Next:**
+  - (1) Skip rebinding texture units whose state is unchanged since the last draw: 7–9 binds per draw, mostly
+    repeats.
+  - (2) The ~3 changed textures per frame: find their sizes and formats, and decode only what changed or decode
+    on the GPU.
+  - (3) Vertex fetch and remap.
+
+### Performance iteration 4 (2026-11-29): texture-bind memo, no measurable gain
+
+- Opt-in `PS3RECOMP_ENG_BIND_MEMO=1` (`rsx_draw_engine.c`, `s_bind_memo`/`s_bind_epoch`):
+  - A unit whose registers repeat within a frame reuses its last plain-cache result.
+  - The memo is dropped on a new frame and whenever a surface or depth target is created.
+  - Test `libs/video/tests/test_tex_bind_memo.c`: 7 checks. The draw engine, frame chain, feedback, subrect and
+    sRGB suites pass with the memo off and on.
+- Result (`runs/race-chain-bindmemo-lm2h3CBH`):
+  - Racing 15–23 fps against 14–21, within run-to-run variation.
+  - `sink_bind_textures` is unchanged in the profile (1.16 % against 1.19 % of all samples), so consecutive draws
+    mostly bind different textures per unit and the memo rarely hits.
+  - Keep it opt-in; do not make it a default.
+- Next: vertex fetch and remap (23 % of the RSX thread).
+
+### Performance iteration 5 (2026-11-29): wake the FIFO walker on PUT stores
+
+- **Observation:**
+  - The port's `frame_clock` (`port/main.cpp`) drains the FIFO only when kicked or after `cellGcm_fifo_kick_wait(4)`
+    times out.
+  - The game advances PUT with plain stores, which do not kick, so each REF fence wait can cost up to 4 ms.
+  - Toolkit kicks for this exist but are off: `PS3RECOMP_GCM_PPU_PUT_KICK=1` (a PPU store of the put word) and
+    `PS3RECOMP_GCM_SPU_PUT_KICK=1` (an SPU transfer over it). Both have tests in the toolkit.
+  - Not pursued: an F16C half→float fast path. The scalar decode flushes denormals, and the whole half path is ~4 %
+    of the RSX thread, below what a race can measure.
+- **Result** (`runs/race-chain-putkick-Epybgo0c`, both kicks on):
+
+  | Run | Racing, mean of 20–40 s | Intro |
+  |---|---|---|
+  | `putkick` | **21.6 fps** | 36–40 fps |
+  | `rpmerge` | 19.8 fps | ~33 fps |
+  | `stacksmerge` | 18.2 fps | |
+  | `bindmemo` | 20.4 fps | |
+
+  - About +8 % while racing; one run, so modest.
+  - The picture is correct; no Vulkan errors or resyncs.
+- **Proposal, not done:** turn both kicks on in the runner after the user's on-screen check.
+- **Remaining for 30 fps:** RSX-thread CPU work (vertex fetch and copy, texture binds, dispatch). Next ideas:
+  fetch vertices straight into the batch ring, a hashed surface lookup for texture binds, and cheaper method
+  dispatch.
+
+### Performance iteration 6 (2026-11-29): fragment-program scan memo
+
+- **Observation** (`runs/race-chain-putkick-Epybgo0c` profile, RSX thread): fragment-program scans ran on every
+  draw:
+  - `rsx_fp_structural_hash` 4.6 %, `rsx_fp_program_size` 1.8 %, gamma and expand unit scans 2.1 %, plus the
+    texture-unit scan.
+  - About 11 % together, for a few programs serving ~1400 draws a frame.
+- **Opt-in `PS3RECOMP_ENG_FP_MEMO=1`** (`rsx_draw_engine.c`, `eng_fp_memo`, validated in `eng_guest_programs`):
+  - 64 direct-mapped entries keyed by the program address. Each holds a copy of the ucode and its size,
+    structural hash and sampled units, plus the gamma and expand results keyed on their per-draw input masks.
+  - An entry is used only while memcmp says the guest bytes are unchanged. Tiled programs are not memoised.
+  - With the memo, the pipeline key mixes the memoised hash with FNV.
+  - Test `libs/video/tests/test_fp_memo.c`: 5 checks (repeat draws, an in-place rewrite builds a new pipeline,
+    restoring the bytes finds the first). The draw engine, frame chain, feedback, subrect and sRGB suites pass with
+    the memo off and on.
+- **Result** (`runs/race-chain-fpmemo-hlSq8Pcf`):
+  - The scans are gone from the profile (structural hash 4.6 % → 0.23 %).
+  - Racing mean (20–40 s) **22.4 fps** against 21.6, a small gain within run-to-run variation; intro 37–40.
+  - The picture is correct; no errors.
+- **Proposal, not done:** default on with the next batch, since it costs nothing and removes CPU work.
+- **Next:** `vk_eng_depth_readback` (3.8 % of the RSX thread and a synchronous GPU wait). Find which depth reads
+  need guest bytes, and whether they can stay on the GPU. Then the vertex path.
+
+### Gamepad not detected (2026-11-29), a host issue
+
+- **The device:** the user's Aolion K10 USB receiver enumerates as an Xbox 360 controller (`045e:028e`, manufacturer
+  "ZhiXu"; `lsusb`, kernel log). Its XInput interface (class `ff`) has no driver bound, and there is no input device.
+- **The cause:**
+  - The running kernel is `7.3.5-2-cachyos`, but the installed package is `linux-cachyos 7.3.6-3`, and
+    `/lib/modules/7.3.5-2-cachyos` no longer exists.
+  - So `xpad` (`CONFIG_JOYSTICK_XPAD=m`) cannot load until a reboot into 7.3.6-3, which ships
+    `kernel/drivers/input/joystick/xpad.ko.zst`.
+- **Fix (the user):** reboot. Expect `[cellPad] SDL controller connected ...` in the game's output.
+- The receiver also alternated between "Controller" and "Receiver Update" in the kernel log, a mode or firmware
+  switch on the pad.
+
+### Performance iteration 7 (2026-11-29): scene depth read as colour on the GPU
+
+- **Observation:**
+  - `RSX_ENGINE_TEX_STATS=1` (extended): ~1.9 times a frame the scene depth (`0x00ED0000`, 2560×720 Z24S8) is
+    sampled as A8R8G8B8 (fmt 0xA5), for soft particles and post effects (`runs/race-chain-depthstats-HDQcrl1E`).
+  - Each read stored the whole depth target into guest memory: a submit-and-wait, a readback and a CPU
+    conversion of ~3.5 M pixels a frame.
+  - The engine's GPU path (`eng_zdepth_as_color`) declined only because the Vulkan backend had no
+    `depth_as_color` hook (`runs/race-chain-depthwhy-h9aa79no`: `hook 0`, every other condition met).
+- **Opt-in `PS3RECOMP_VK_DEPTH_AS_COLOR=1`** (`rsx_vulkan_backend.c`, `vk_eng_depth_as_color`):
+  - The depth is copied into the depth object's own R32F texture (`depth_copy`, via `vk_eng_depth_copy`, shared
+    code with the snapshot but not its texture).
+  - One draw through the engine's pipeline path packs R = bits 15..8, G = 7..0, B = 0, A = 23..16 of
+    round(d·0xFFFFFF). The rounding is exact, in two 32-bit integer halves.
+  - Only the bound state is saved and restored. Results are COLOR objects flagged `conv`, which `texture_release`
+    accepts.
+- **Two bugs found on the way** (both runs kept as evidence):
+  - (a) `runs/race-chain-depthgpu-Gtyxyxjh` segfaulted in the driver: restoring the whole `s_e2` struct
+    reinstated destroyed resources.
+  - (b) `runs/race-chain-depthgpu2-yFQ9IKjL` and `depthgpu3-rQk3xa6Y` gave a broken picture (shrunken scene,
+    streaks, missing HUD plates) and a false 25.4 fps:
+    - the conversion shared and overwrote the engine's depth snapshot;
+    - `texture_release` refused the colour results, so they leaked until "object table full (2048)", 14,410
+      times;
+    - 0 conversions succeeded.
+- **GPU test** `libs/video/tests/test_vulkan_depth_as_color.c`, **71 checks**:
+  - byte-exact results for 29 depths, including both neighbours of rounding halves;
+  - the engine's next draw is intact;
+  - the engine's snapshot is untouched by a conversion at another size;
+  - 6,144 conversions do not grow the object table.
+  - `test_vulkan_rp_merge` and `test_vulkan_res_scale` still pass.
+- **Result** (`runs/race-chain-depthgpu5-GOPcLxZ6`):
+  - 0 "object table full" and 0 refused releases.
+  - ~1.9 conversions made per frame, 0 refused, and no depth stores to guest memory any more.
+  - **Racing mean 26.9 fps** (20–40 s; was 22.4), intro ~50 fps.
+  - The picture is correct (agent check of `last_live.ppm`); no errors.
+- **Proposal, not done:** default on after the user's on-screen check, looking especially at dust, smoke and
+  water edges.

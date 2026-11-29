@@ -16,7 +16,7 @@ into `patches/` as changes against ps3recomp, with a regression test each.
    resolutions are in.
 
 ## Performance and stability
-5. **Performance (in progress).** Racing now runs at 14–21 fps headless (was ~3). Next: a steady 30 fps
+5. **Performance (in progress).** Racing now runs at ~27 fps headless (was ~3). Next: a steady 30 fps
    (non-blocking GPU flushes, texture-bind submits, readbacks), then 60 fps, which needs the game's own 30 fps cap
    lifted.
 6. **Long sessions.** A full race and several races in a row without crashes, hangs or growing memory.
@@ -40,5 +40,6 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Race brightness, contrast and sky (were dark and flat compared with RPCS3), patch 0023.
 - Race HUD size: the timer and position digits were drawn at about 40 %, patch 0024.
 - Race frame rate ~3 → 14–21 fps: draw batching on, SPU overlay scan pre-filter (0025), render-pass merging (0026).
+- Race frame rate → ~27 fps: FIFO walker woken on put stores, fragment-program scan memo (0027), scene depth read as colour on the GPU (0028).
 
 Online play is out of scope: the port runs offline.

@@ -580,6 +580,47 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_VK_RP_MERGE", "1", 0);
 #endif
     }
+    /* The FIFO walker drained only when kicked or every 4 ms, and the game
+     * advances put with plain stores, so each fence wait could cost 4 ms.
+     * Wake it on PPU stores and SPU transfers of the put word: racing ~18-20
+     * -> ~21.6 fps. Off with PS3RECOMP_GCM_PPU_PUT_KICK=0 / _SPU_PUT_KICK=0. */
+    if (!getenv("PS3RECOMP_GCM_PPU_PUT_KICK")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_GCM_PPU_PUT_KICK", "1");
+#else
+        setenv("PS3RECOMP_GCM_PPU_PUT_KICK", "1", 0);
+#endif
+    }
+    if (!getenv("PS3RECOMP_GCM_SPU_PUT_KICK")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_GCM_SPU_PUT_KICK", "1");
+#else
+        setenv("PS3RECOMP_GCM_SPU_PUT_KICK", "1", 0);
+#endif
+    }
+    /* The fragment-program scans (size, structural hash, sampled, gamma and
+     * expand units) ran on every draw: ~11 % of the RSX thread for a few
+     * programs. Remember them per program while its bytes are unchanged.
+     * Off with PS3RECOMP_ENG_FP_MEMO=0. */
+    if (!getenv("PS3RECOMP_ENG_FP_MEMO")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_ENG_FP_MEMO", "1");
+#else
+        setenv("PS3RECOMP_ENG_FP_MEMO", "1", 0);
+#endif
+    }
+    /* The scene depth is sampled as A8R8G8B8 about twice a frame (soft
+     * particles, post effects). Without the backend's depth_as_color it was
+     * stored into guest memory each time: a GPU wait, a readback and a CPU
+     * conversion of 2560x720. Racing 22.4 -> 26.9 fps. Off with
+     * PS3RECOMP_VK_DEPTH_AS_COLOR=0. */
+    if (!getenv("PS3RECOMP_VK_DEPTH_AS_COLOR")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_VK_DEPTH_AS_COLOR", "1");
+#else
+        setenv("PS3RECOMP_VK_DEPTH_AS_COLOR", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);
