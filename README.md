@@ -11,8 +11,12 @@ disc and a decrypted `EBOOT.ELF` from it; the build lifts the game on your machi
 ## Status
 The port builds, plays the intro in a Vulkan window, renders menu text and accepts keyboard input;
 menus can be navigated through character selection into a race. The controls screen renders with
-fully legible labels. In-race rendering is still badly broken (a nearly white frame), so the game is
-not playable yet. Vulkan windowing and font fixes live in `patches/` as changes against ps3recomp.
+fully legible labels. The nearly white race frame was auto-exposure stuck at its maximum, because the
+title reads small render targets back with the CPU; patch 0015 writes them back to guest memory, and the
+runner enables it by default (`PS3RECOMP_ENG_WRITEBACK_SMALL=4096`, set `0` to disable). The race now
+renders recognisably in headless captures, with a grainy sky and background still to fix; it is not yet
+confirmed on a host screen. Vulkan windowing, font and render-target write-back fixes live in `patches/`
+as changes against ps3recomp.
 See [NOTES.md](NOTES.md) for the evidence and working log.
 
 ## Layout

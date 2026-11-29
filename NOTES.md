@@ -616,3 +616,174 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   unconverted pipeline and removing it restores the converted pipeline; the synthetic test and port rebuild passed.
   Host run `runs/race-no-srgb-sl8jeDOI/frame.png` remains severely white. This does not prove sRGB never contributes:
   the captures differ in frame/scene state and the diagnostic changes every eligible shader, not just one pass.
+
+## Same-run frame chain capture and the sub-rectangle feedback test (2026-11-28, no host run yet)
+
+**Tooling only. No new game evidence yet; the cause of the white race frame is still unknown.**
+
+- **`RSX_ENGINE_FRAME_CHAIN=<existing dir>`** (local toolkit edit in `libs/video/rsx_draw_engine.c`, diagnostic only,
+  off by default, does not change rendering). It captures **one** frame from its first command to its present, inside
+  one process. Which frame: touch `<dir>/capture` while the scene is on screen (it is removed when the capture
+  starts), or `RSX_ENGINE_FRAME_CHAIN_AT=<present counter>`, or `RSX_ENGINE_FRAME_CHAIN_MINDRAWS=<n>` (plus
+  optional `_SKIP=<k>`). Outputs:
+  - `chain.txt`: every command in order. Each draw has pipeline, FP hash, targets (format/size/pitch/AA/serial),
+    zeta, colour masks, blend factors/equations/constant colour, depth/alpha/stencil/cull, scissor, viewport, each
+    bound texture with where it resolved (own target copy, another surface with serial, depth, guest memory) and
+    the **exact fragment constant buffer uploaded for that draw**. Also logged: clears, guest transfers into
+    targets, surfaces created mid-frame, and every **SKIP** with its reason (`texture-bind-rejected` with the
+    texture's size/pitch, `empty-scissor`, `no-pipeline`, `vertex-fetch-failed`, …).
+  - `stats.tsv`: after every draw/clear/transfer, for each target it touched: unclamped mean RGB, min, max,
+    near-white fraction (R,G,B ≥ 0.95), over-1.0 fraction (FP16 targets), NaN/Inf count, centre pixel. Also rows for
+    frame start, pass before/end, inputs and present.
+  - `summary.txt`: the first jump (≥ 0.05) of near-white or over-1.0 per surface, and the first time each surface
+    exceeds 50 % near white, with draw/command/pass numbers.
+  - Images: `start_sNN.ppm` (every surface at frame start), `pPPP_before/end_tK.ppm` (full), `dDDDD_tK.ppm` after
+    every draw on a fixed grid (every `RSX_ENGINE_FRAME_CHAIN_STEP`=4 px from (0,0); `_IMAGES=0` disables),
+    `input_sNN_wSERIAL.ppm` / `input_zNN_wSERIAL.pgm` for each sampled surface version, `present.ppm`.
+  - The Vulkan present is a plain UNORM→UNORM blit of the presented surface (`vk_eng_present`), so `present.ppm`
+    is what the window shows, apart from scaling.
+  - Synthetic regression `libs/video/tests/test_frame_chain_engine.c` (**29 checks passed**): a modelled backend
+    (each surface one colour; each draw adds 0.3) runs a two-pass frame with a clear, additive ONE/ONE blend, an
+    empty-scissor skip, a rejected crop read and a texture read of the first pass's target. It checks capture of
+    only the selected frame, command order, measured values (0.2 → 0.502 → 0.8 → 1.0), the summary's jump at
+    draw 2, the input record, image sizes and pixels, the trigger file, and that it is off without the variable.
+- **Sub-rectangle feedback (`PS3RECOMP_ENG_FEEDBACK_SUBRECT=1`, opt-in, off by default; changes rendering when on).**
+  `eng_color_feedback_subrect` accepts an own-target read that starts at the target's base with the target's own
+  non-zero pitch, the same format/linear/2D/no-mip layout, and width/height ≤ the target. That is the captured
+  2556×719 read of a 2560×720 FP16 target. Texel (x,y) is then target pixel (x,y), so the engine samples a
+  **cropped copy** of the top-left w×h region (new optional backend hook `color_snapshot_rect`, implemented in
+  `rsx_vulkan_backend.c` by generalising the existing colour copy). Normalised coordinates and edge clamping then
+  span 2556×719, not the whole target. Rejected as before: different/zero pitch, larger dims, format
+  reinterpretation, swizzled, mipmapped, a backend without the hook, two different crops of one target in one draw.
+  A texture starting **inside** a target (not at its base) is still not detected as feedback and uploads from
+  memory as before. Regression `libs/video/tests/test_color_feedback_subrect.c` (**32 checks passed**; three
+  deliberate engine mutations were each caught). Whether this changes the white race image is **unknown** until a
+  frame-chain capture shows it.
+- Existing tests after both changes: `test_color_feedback_engine.c` 59/59, `test_rsx_draw_engine.c` 263 + `single` 5
+  (also with `PS3RECOMP_ENG_FEEDBACK_PER_PASS=1`), `test_rsx_framebuffer_srgb.c` 0 failures,
+  `tools/test_rsx_immediate_vertices.py` passed. The port rebuilt (`port/build/MyGameRecomp`, 22:08) with only the
+  existing warnings. Both new tests were added to the toolkit's `.github/workflows/linux.yml` (local, unpushed).
+- **First frame-chain host runs.** `runs/race-chain-aeAiyzFR` captured nothing: the trigger was never created
+  (`$out` exists only in the terminal that set it; the instructions were wrong). `runs/race-chain-tfeInbhL`
+  (`MINDRAWS=800 SKIP=300`) captured "frame" 6013, but **presents are not guest frames** in this setup. The
+  previous present interval held 3000 guest draws, while the captured interval held only 400 draws: the 1024×2048
+  shadow pass into `0x0B030000` with three scissored clears, and no skips. It ended at a host present of the stale
+  display buffer. The host frame clock presents independently of the guest's flips, roughly once every three guest
+  frames here.
+- **Same-instant observations** from that run's frame-start snapshots (`start_sNN.ppm`, `stats.tsv`), all read
+  at one moment in one process:
+  - Scene target `0x00750000` (RGBA8, 2560×720, AA 2×1) is 84 % near white. Its image shows the quad bike and
+    scenery under a white wash, so the white is already present in the scene target itself.
+  - Display buffers `0x00010000`/`0x00394000` are 85 % near white.
+  - The FP16 downsample chain holds very large values: `0x02195900` 320×180 mean ≈ 12.3, max 16, 96 % of pixels
+    over 1.0; `0x022BCE00`…`0x022C1600` (40×22 … 10×5) means ≈ 12, max 16; `0x02276900`, `0x022AED00`,
+    `0x02206100`, … means ≈ 5.4, max 8.
+  - `0x02903600` (FP16 16×16) is uniformly (3, 0, 0, 0.1), and `0x07EBA600` (FP16 16×16) has centre
+    (0.68, 0.56, 0.02, 0.09). Their roles are unknown.
+  - Hypothesis only, not tested: the round maxima (8 and 16) look like a fixed scale applied to an 8-bit
+    source, for example an RGBA8 target carrying an encoded HDR range. Alpha statistics were not recorded in that
+    run, so it is open whether the scene target's alpha is what the game expects.
+- **Fix to the capture:** frame boundaries are now **guest flips**: the in-FIFO flip word through
+  `rsx_draw_engine_note_flip`, the FIFO flip method `sink_flip`, or `present_buffer`. `note_flip` only posts the
+  flip, and the engine takes it at its next command or present, so no readback runs on the GCM caller's thread.
+  Host presents inside a captured frame are logged ("host present N … the frame continues") but do not end it.
+  A title that never flips falls back to presents. `_MINDRAWS` now counts guest draws per flip; `_AT` counts frame
+  boundaries. `stats.tsv` gained `mean_a` and `alpha_one` (fraction of alpha ≥ 1) before `image`. The test grew to
+  **32 checks** (host present mid-frame, posted flip taken at the next command, flip ends the frame). All other suites
+  re-run and pass; the port was rebuilt at 22:34.
+- **Frame boundaries, measured (`runs/race-chain-fliplog-MeX5C2Vs`, `RSX_ENGINE_FRAME_CHAIN_FLIPLOG=1`):** all race
+  flips are noted from one non-walker thread (the title's PPU path through `gcm_flip_request`), not from the thread
+  that submits draws. Normally ~5800 guest draws lie between flips, but while a capture slows the walker the next
+  flip arrives after ~300 draws, so flips are **not in command order**. The capture therefore spans by draw count:
+  `RSX_ENGINE_FRAME_CHAIN_DRAWS=<n>` (flips inside are logged as markers). Test grew to 38 checks.
+- **Automated headless capture:** `work/tools/race_capture.sh <label> [VAR=value …]` (local, untracked) boots
+  without a window, drives the menus with `PAD_FILE` (intro skip → Zeitfahren → Freies Spiel → defaults → motorbike),
+  saves `steps/*.ppm` before each press, and captures 6500 draws at race size (`MINDRAWS=800 SKIP=150`, `STEP=8`).
+  The host GPU is now usable from the agent session.
+- **Baseline `runs/race-chain-baseline-iDebP8by` (6501 draws, 872 MB):** passes per frame are shadow
+  `0x0A820000` (~2340 draws, captured slowly) → `0x00ED0000` → `0x01650000` → `0x07B85500` 640×480 → **scene MRT
+  A=`0x00750000` + B=`0x01650000`** (pass 4, ~540 draws) → next frame. Observations:
+  - The scene target enters pass 4 already **76 % near white with alpha 1.0 everywhere** (`p004_before_t0.ppm`).
+    Pass 4 has no clear, and its draws barely change the statistics (0.7597 → 0.7598 over the first 40 draws).
+  - `0x07B85500` reaches 97 % near white in pass 3 (draw 2492).
+  - The summary's first jump on the scene target is at draw 2701 (0.758 → 0.850).
+  - Hypotheses to test, not established: the bulk white is inherited by the scene target from an earlier write
+    (another pass, an aliasing surface, a guest transfer, or the previous frame's post-processing writing back
+    into it), rather than produced by the scene draws.
+- **Capture perturbation found and fixed (loop iteration 1).** Every per-draw capture so far triggered exactly one
+  `FIFO resync (unmapped-JUMP)` shortly after it started (`runs/race-chain-baseline-iDebP8by`,
+  `race-chain-fliplog-MeX5C2Vs`, `race-chain-tfeInbhL`: one resync each, always just after "capturing"). The
+  readback after every draw slowed the walker until the title's ring overtook it, and whole passes were dropped:
+  those captures contain **no post-processing passes**, an artefact of the capture. New
+  `RSX_ENGINE_FRAME_CHAIN_PER_DRAW=0` logs every draw in full but reads targets back only at pass boundaries,
+  inputs, start and end (test: 42 checks).
+- **Light capture `runs/race-chain-light-ADdy0AV8` (no resync, complete frames, ~1263 commands each).** Frame
+  order: shadow `0x0A820000` (~1067 draws) → `0x00ED0000` → clear `0x01650000` → `0x07B85500` → **scene MRT
+  A=`0x00750000` + B=`0x01650000`** (pass 4, ~62 draws, pipes 142, …) → small passes → A again (passes 8, 9) →
+  FP16 bloom chain `0x02195900`…`0x022C1600` (input: B as RGBA8) → B rewritten (pass 16) → … → resolve
+  `0x01DD0000` (pass 21: A as RGBA8, B as `Y16_X16_FLOAT` 0xBF) → … → composite into the display buffer (pass 28).
+  - Observation: after pass 4, **B looks like a correctly exposed scene and A is washed out**
+    (`p004_end_t0.ppm` vs `p004_end_t1.ppm`). The resolve output and the final composite are washed out.
+  - Observation: scene shader `fp 6755B42A5DE701FC` (pipe 142, `shaders/pipe142.ps.hlsl`) writes output 0 (A)
+    = `h0` and output 1 (B) = `h0 × c[47]`, with `c[47] = 0.0625`. sRGB output conversion applies to both. There
+    is no blending, and the masks are full.
+  - Observation (pixel test): wherever A is not clipped (172 k pixels), B = sRGB(linear(A)/16), with mean abs
+    error 0.003 and a median linear ratio of 0.0625. So the MRT outputs are internally consistent.
+  - Inference: since B = sRGB(h0/16) averages 0.79, the lit colour **h0 is ≈ 8 (linear) over most of the
+    sunlit scene**. With sun colour `c[31]` = (2.8, 2.6, 2.3), sun direction `c[35]` and specular `c[36]`/`c[38]`
+    = 5, a plausible h0 is ~1–2. Some lighting term is several times too large. The washed resolve and bloom
+    (bloom chain means ≈ 11.7, max 16 = B decoded ×16) follow from that.
+  - Hypotheses for the next iteration, not tested: a wrong decode of a float lookup texture read from **main
+    memory** by this shader (`t10` 4×1 `W16Z16Y16X16_FLOAT` 0xBA at `1:0x0077B380`, `t12` 32×512
+    `Y16_X16_FLOAT` at `1:0x00414180`, `t11` 256×1 X16 0xB4), the cube-map lighting (`t14`/`t15`, sRGB-decoded,
+    mask 7), or a decompiler issue in the lighting arithmetic (the division `h0 /= h3.w`).
+- **Loop iteration 2 (2026-11-28/29).** New opt-in diagnostics, all tested and off by default:
+  - `RSX_ENGINE_FRAME_CHAIN_GUEST_BYTES` dumps raw guest-memory textures as `guest_*.bin`.
+  - `RSX_ENGINE_FP_CONST_OVERRIDE=<fp>:<slot>:x,y,z,w` is a rendering-changing constant override.
+  - `RSX_ENGINE_FRAME_CHAIN_PER_DRAW_TARGET=<offset>` (+`_BUDGET`) follows one target draw by draw.
+  - `RSX_ENGINE_FRAME_CHAIN_VPCONST=<list>` logs transform constants per draw.
+
+  Tests: frame chain 47, feedback 63, subrect 32, draw engine and sRGB suites pass.
+  - **Rejected:**
+    - Decode of the scene shader's main-memory lookup textures (`runs/race-chain-guestbytes-7PG0E0gP`). The
+      32×512 `Y16X16_FLOAT` table is swizzled, and `rsx_texture_decode` matches an independent Morton decode
+      exactly (max diff 0). It is a smooth specular LUT, 0.2–1.07 except 1000 at max gloss and N·H = 1. The 4×1
+      `W16Z16Y16X16_FLOAT` table holds small scale/offset values, and the X16 table is a 0→1 ramp.
+    - H/R register aliasing in pipe 142: a static scan found no read that depends on it.
+    - The result-scale modifier table: it matches RPCS3.
+  - **Established:** the resolve pass `fp 6181734F7B54A3D0` outputs A's colour unchanged, and uses `0x01650000`
+    read as `Y16X16_FLOAT` only as `alpha = length(xy)` (motion vectors; pass 16 rewrites that target as velocity
+    after bloom consumed the scene/16 copy). So **the displayed image is essentially A = h0, clipped**, and
+    h0 ≈ 8 is the defect.
+  - `runs/race-chain-scenedraws-jaQm8wXH`: in a moving-camera frame, the scene pass is ~2200 draws and B
+    brightens gradually over many shaders, not through one draw, so the cause is global.
+  - **Lead:** pipe 142's last colour step multiplies by `tc6.y`, which the vertex program sets to
+    **`vp_c[33].x`** (a per-draw constant, probably exposure). Next: read its value per draw (capture
+    `race-chain-vpconst-*` with `RSX_ENGINE_FRAME_CHAIN_VPCONST=33,35,36,56,57,465`) and check whether it is
+    stale, mis-indexed or several times too large.
+- **ROOT CAUSE FOUND (loop iteration 3, 2026-11-29).** The white race picture comes from **auto-exposure stuck at
+  its maximum**:
+  - The scene shaders multiply their final colour by vertex constant **`c[33].x`** (pipe 142: `tc6.y`, used at the
+    last colour step). In `runs/race-chain-vpconst-RUz6DVvT` it is **35.3 in every draw of every pass and frame**.
+  - Inference, consistent with the test below: the title computes exposure on the CPU from small render targets
+    it reads back from local memory. The engine keeps targets on the host GPU, and a CPU load is not trapped, so
+    the title read stale memory (no light) and clamped exposure to its maximum.
+  - **Opt-in fix `PS3RECOMP_ENG_WRITEBACK_SMALL=<max pixels>`** (`rsx_draw_engine.c` `eng_writeback_small`,
+    called from `eng_present`): at every present, each colour surface of at most that many pixels drawn since its
+    last store is written into guest memory through the existing `rsx_draw_engine_guest_read` (RGBA8, or FP16 as
+    big-endian halves). Test in `test_color_feedback_engine.c`: the FP16 target is stored at present, it is not
+    stored again when undrawn, and the option is off by default (**66 checks**). All other suites pass.
+  - **Result, `runs/race-chain-writeback-aw5KZGc3` (`=4096`):** `c[33].x` = **0.646** (was 35.3).
+    - Display buffers `0x00010000`/`0x00394000`: near white **0.0003 %** (was 68–85 %), mean RGB
+      (0.40, 0.37, 0.28).
+    - Scene target `0x00750000`: near white 0.004 % (was 76–84 %).
+    - `present.ppm` and `last_live.ppm` show a recognisable race: the bike from behind, the field of vehicles,
+      sand, sky, the HUD and the "LOS" start prompt. Visual check by the agent; the user has not yet confirmed it on
+      screen.
+  - **Remaining visible issue (new, not investigated):** the sky, trees and distant background look grainy/speckled.
+  - Unknowns: which small target(s) the title actually reads (4096 px covers every target ≤ 64×64; the 16×16 FP16
+    targets `0x02903600` and `0x07EC6D80` are candidates); when exactly in the frame it reads them (write-back
+    happens at host presents, so exposure may lag a frame); and the performance cost.
+  - Proposal, not done: make write-back of small targets the default for this port (for example
+    `PS3RECOMP_ENG_WRITEBACK_SMALL=4096` in the launcher, or a narrower rule once the target is known), after the
+    user confirms on the host.

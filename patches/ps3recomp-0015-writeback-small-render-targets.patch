@@ -1,0 +1,91 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index f8a97a62..a0d0fee3 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -4016,6 +4016,43 @@ static void eng_frame_hooks(void)
+     eng_dbz_stats_frame();
+ }
+ 
++/* PS3RECOMP_ENG_WRITEBACK_SMALL=<max pixels> (off by default; experiment).
++ * A title can read a render target back with the CPU -- an average-luminance
++ * target an auto-exposure controller reads, say -- and a CPU load of local
++ * memory is not seen here, so it reads whatever guest memory last held. At
++ * every present this stores each colour surface of at most that many pixels
++ * that was drawn since its last store into guest memory, in the layout a
++ * texture of the same format decodes (rsx_draw_engine_guest_read). Large
++ * targets are left alone: the cost is a readback each. Returns how many
++ * surfaces were stored. */
++static long s_writeback_small = -1;          /* -1 unread; tests reset it */
++static u32 eng_writeback_small(void)
++{
++    if (s_writeback_small < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_WRITEBACK_SMALL");
++        s_writeback_small = (e && *e) ? atol(e) : 0;
++        if (s_writeback_small > 0)
++            fprintf(stderr, "[rsx engine] EXPERIMENT: writing back surfaces of <= %ld pixels"
++                    " each present\n", s_writeback_small);
++    }
++    if (s_writeback_small <= 0 || !g.be->readback) return 0;
++    u32 n = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        eng_surface* s = &g.surfaces[i];
++        if (!s->handle || !s->guest_dirty || !s->pitch ||
++            (u64)s->w * s->h > (u64)s_writeback_small)
++            continue;
++        const u32 bpp = eng_transfer_bpp(s->fmt);
++        if (bpp != 4u && bpp != 8u) continue;
++        if (s->pitch < s->w * bpp) continue;
++        rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w * bpp / 4u, s->h);
++        s->guest_dirty = 0;
++        eng_textures_touch(s->location, s->offset, s->pitch * s->h);
++        n++;
++    }
++    return n;
++}
++
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
+@@ -4032,6 +4069,7 @@ static void eng_present(u32 buffer_id)
+                     g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
+     }
+     pd_present(target);
++    eng_writeback_small();
+     g.last_present_surface = target;
+     g.be->present(g.be->user, g.surfaces[target].handle);
+     g.frames++;
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 3fa9c9fe..c3bba57a 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -35,6 +35,30 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();nt=eng_current_target_set(targets);u32 zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));memset(tx,0,sizeof tx);T(sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&copies==0&&stub.n_depth_snapshot==1,"newer depth wins over own color metadata");down();
+  /* The zeta is canvas-sized; the snapshot covers only the texture's region. */
+  up();nt=eng_current_target_set(targets);zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));m(M_TEX_UNIT+0x18,(128<<16)|160);memset(tx,0,sizeof tx);T(g.zdepths[zs].w>128&&sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&stub.snapshot_w==128&&stub.snapshot_h==160,"depth snapshot cropped to the sampled texture");down();
++ /* PS3RECOMP_ENG_WRITEBACK_SMALL: a drawn small FP16 target reaches guest
++  * memory at present as big-endian halves; off by default; once per draw. */
++ for (int on = 0; on < 2; on++) {
++     engine_up(); s_writeback_small = on ? 256 : 0;
++     m(M_SURFACE_FORMAT, 0x14B);                  /* F_W16Z16Y16X16 colour */
++     m(M_SURFACE_CLIP_H, 16u << 16); m(M_SURFACE_CLIP_V, 16u << 16);
++     m(M_COLOR_A_PITCH, 128);
++     u8* gm = (u8*)eng_guest_ptr(NULL, RSX_LOCATION_LOCAL, 0x40000, 8);
++     if (gm) memset(gm, 0, 128 * 16);
++     draw_triangle();
++     rsx_draw_engine_present();
++     /* The stub reads every FP16 pixel back as halves 1.0, 2.0, 3.0, 4.0. */
++     const int stored = gm && gm[0] == 0x3C && gm[1] == 0x00 && gm[2] == 0x40 && gm[3] == 0x00 &&
++                        gm[6] == 0x44 && gm[7] == 0x00 && gm[15 * 128 + 15 * 8] == 0x3C;
++     if (on) {
++         T(stored, "small FP16 target written back as big-endian halves at present");
++         if (gm) memset(gm, 0, 8);
++         rsx_draw_engine_present();
++         T(gm && gm[0] == 0, "an undrawn target is not stored again");
++     } else {
++         T(gm && !stored && gm[0] == 0, "write-back stays off by default");
++     }
++     s_writeback_small = -1; engine_down();
++ }
+  /* Full physical layouts and matching formats, without reinterpretation. */
+  const rsx_be_format f[]={RSX_BE_FMT_R8G8B8A8,RSX_BE_FMT_R16G16B16A16F,RSX_BE_FMT_R32G32B32A32F,RSX_BE_FMT_R32F};const u32 b[]={0xA5,0xBA,0xBB,0xBC},bp[]={4,8,16,4};for(unsigned i=0;i<4;i++){const u32 cf[4]={8,11,12,13};rsx_dsp_surface sf={.color_format=cf[i],.raster_type=1};eng_surface s={.w=128,.h=64,.fmt=f[i],.pitch=128*bp[i]};rsx_dsp_texture t={.format=b[i],.dimension=2,.width=128,.height=64,.mipmaps=1,.pitch=128*bp[i],.depth=1};T(eng_color_feedback_compatible(&s,&t,&sf),"compatible integer/float full physical layout");t.width=64;T(!eng_color_feedback_compatible(&s,&t,&sf),"logical width must not replace AA physical width");t.width=128;s.pitch=t.pitch=0;T(eng_color_feedback_compatible(&s,&t,&sf),"zero pitch means matching packed rows");s.pitch=t.pitch=128*bp[i]+64;T(eng_color_feedback_compatible(&s,&t,&sf),"matching padded pitch supported");}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}

@@ -444,6 +444,22 @@ int main(int argc, char** argv)
 
     printf("=== ps3recomp game runner ===\n");
 
+    /* MotorStorm: Pacific Rift computes its auto-exposure on the CPU from small
+     * render targets it reads back from local memory. The draw engine keeps
+     * targets on the host GPU and does not trap CPU loads, so without a write-back
+     * the title reads stale memory, clamps exposure at its maximum (vertex
+     * constant c[33].x = 35.3) and the race renders almost white. Store every
+     * drawn target of up to 64x64 pixels into guest memory at each present
+     * (ps3recomp eng_writeback_small). An explicit value, including 0 to turn
+     * it off, is left alone. */
+    if (!getenv("PS3RECOMP_ENG_WRITEBACK_SMALL")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_ENG_WRITEBACK_SMALL", "4096");
+#else
+        setenv("PS3RECOMP_ENG_WRITEBACK_SMALL", "4096", 0);
+#endif
+    }
+
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);
 
