@@ -1329,3 +1329,59 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - The picture is correct (agent check of `last_live.ppm`); no errors.
 - **Proposal, not done:** default on after the user's on-screen check, looking especially at dust, smoke and
   water edges.
+
+### Performance iteration 9 (2026-11-29): range remap for indexed draws, CPU saved but no frame-rate gain
+
+- **Profile with all defaults** (`runs/race-chain-perfdefaults-xOeqfQBM`): racing 27.2 fps. Shares of the RSX
+  thread:
+
+  | Stage | Share |
+  |---|---|
+  | Vertex path: fetch 13.2 %, remap 9.3 %, decode element, topology indices, plan | ~31 % |
+  | `decode_texel` and texture hashes | ~14 % |
+  | FIFO and dispatch | ~12 % |
+
+- **Opt-in `PS3RECOMP_VTX_RANGE_REMAP=1`** (`rsx_vertex_compact.c`, `rsx_vertex_remap_range`):
+  - An indexed draw whose references share one base index, and whose vertex range is strictly smaller than the
+    reference count, is remapped by "vertex id − minimum" instead of hashing.
+  - "Strictly smaller" matters: the engine reads unique == count as "not remapped, draw in order". The first
+    version broke `test_rsx_draw_engine`'s "16-bit restart off" case, which was caught before measuring.
+  - Test `libs/video/tests/test_vertex_range_remap.c`: 2,011 checks, including that case and 2,000 random lists.
+  - Vertex tests, the engine suite (all modes) and frame chain pass with it off and on.
+- **Result** (`runs/race-chain-rangeremap2-yXwc3lcf`; a run on the buggy build, `rangeremap-5rwk7sM7`, is
+  discarded):
+  - `rsx_vertex_remap_build` fell from 9.3 % to 5.0 % of the RSX thread.
+  - **Racing 27.1 fps** against 27.2, so no gain. The picture is correct; no errors.
+  - Keep it opt-in. The RSX thread is no longer the only limit at ~27 fps.
+- **Next:** stack samples while racing with all defaults, to see what each frame now waits on (main thread,
+  SPU jobs, GPU, frame pacing).
+
+### Performance iteration 10 (2026-11-29): colour copies inside the batch
+
+- **Stack samples with all defaults** (`runs/race-chain-stacks27-BfL1omXZ`, racing ~25–28 fps):
+  - The RSX thread is busy in 34/38 samples, so it is the limit. The main thread is busy in 18/38.
+  - RSX samples: vertex fetch and remap 11; GPU waits 6, of which 4 are batch flushes and 2 are
+    `vk_eng_color_copy` → `vk_begin` → submit-and-wait; surface readbacks for reinterpreted reads
+    (`rsx_draw_engine_guest_read`) 2; pipeline lookup 2.
+- **Opt-in `PS3RECOMP_VK_BATCH_COLOR_COPY=1`** (`rsx_vulkan_backend.c`, `vk_eng_color_copy`):
+  - The colour snapshot joins the open batch behind a full barrier, as the depth snapshot does, instead of
+    flushing and waiting twice.
+  - GPU test `libs/video/tests/test_vulkan_batch_copy.c`: 7 checks. No submission for the copy; later clears and
+    draws do not leak in; a draw in an open merged pass is included.
+  - The rp merge, depth-as-colour and res-scale GPU tests pass.
+- **Result** (`runs/race-chain-batchcopy-VOFzazjB`):
+  - Racing 27.5 fps against 27.1–27.2, within noise; intro ~48–50.
+  - The picture is correct; no errors.
+- **Two small savings in a row without a measurable gain** (range remap, batched copy). Next: measure both
+  together.
+- **Combined** (`runs/race-chain-combo-AtHILlEt`, `PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_RANGE_REMAP=1`):
+  - **Racing 28.4 fps** against 27.1–27.5 in the last three runs, about +1 fps; intro ~48–50.
+  - The picture is correct; no errors.
+  - Proposed as runner defaults after the user's on-screen check.
+- **Where 30 fps stands:** the RSX thread is the limit, and the cheap waits and repeated scans are gone. What
+  remains is spread across vertex fetch and conversion, CPU texture decode of ~3 changing textures per frame,
+  FIFO dispatch, and batch flushes that wait for the GPU. The next steps are larger:
+  - (a) Asynchronous batch flushes: double-buffered rings and command buffers; wait only on reuse.
+  - (b) Fetch vertices straight into the batch ring, saving one copy.
+  - (c) Decode the changing textures on the GPU, or only their changed part.
+  - (d) A separate GPU-submission thread.

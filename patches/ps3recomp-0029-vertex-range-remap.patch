@@ -1,0 +1,167 @@
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index 0695bb93..e8a7d22e 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -413,6 +413,47 @@ static u64 rsx_vertex_remap_hash(u64 value)
+     return value;
+ }
+ 
++/* Opt-in PS3RECOMP_VTX_RANGE_REMAP=1: an indexed draw whose references all
++ * share one base index and span a vertex range no larger than the reference
++ * count is remapped by "vertex id - minimum" instead of through the hash
++ * table. The unique set is then the whole range in vertex order -- it may
++ * include a few vertices the draw never names, all inside the range it does
++ * name, so every fetch stays in the vertex data the draw uses. The contract is
++ * unchanged: refs[occurrence_to_unique[i]] is the i-th original reference.
++ * The hash pass was ~9 % of the RSX thread in a MotorStorm: Pacific Rift race. */
++static int rsx_vertex_range_remap_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_VTX_RANGE_REMAP"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
++static int rsx_vertex_remap_range(rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
++                                  u32* unique_count)
++{
++    const u32 base = refs[0].base_index;
++    u32 lo = refs[0].vertex_id, hi = lo;
++    for (u32 i = 1; i < count; i++) {
++        if (refs[i].base_index != base) return 0;
++        const u32 v = refs[i].vertex_id;
++        if (v < lo) lo = v;
++        if (v > hi) hi = v;
++    }
++    const u32 span = hi - lo;           /* range size - 1 */
++    /* Strictly smaller than the reference count: the engine reads unique ==
++     * count as "not remapped" and draws refs in their original order, which
++     * this path does not keep (and the range may hold vertices never named). */
++    if (span + 1u >= count) return 0;
++    for (u32 i = 0; i < count; i++)
++        remap->occurrence_to_unique[i] = refs[i].vertex_id - lo;
++    for (u32 k = 0; k <= span; k++) {
++        refs[k].vertex_id = lo + k;
++        refs[k].base_index = base;
++    }
++    *unique_count = span + 1u;
++    return 1;
++}
++
+ int rsx_vertex_remap_build(
+     rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
+     u32* unique_count)
+@@ -432,6 +473,9 @@ int rsx_vertex_remap_build(
+         remap->occurrence_capacity = count;
+     }
+ 
++    if (rsx_vertex_range_remap_on() && rsx_vertex_remap_range(remap, refs, count, unique_count))
++        return 1;
++
+     if (count > UINT_MAX / 2u)
+         return 0;
+     u32 slot_capacity = 16u;
+diff --git a/libs/video/tests/test_vertex_range_remap.c b/libs/video/tests/test_vertex_range_remap.c
+new file mode 100644
+index 00000000..e9422a79
+--- /dev/null
++++ b/libs/video/tests/test_vertex_range_remap.c
+@@ -0,0 +1,99 @@
++/* PS3RECOMP_VTX_RANGE_REMAP=1: rsx_vertex_remap_build's range path. Whatever
++ * path runs, refs[occurrence_to_unique[i]] must be the i-th original
++ * reference (the only thing the engine relies on):
++ *  - one base index, range <= count: the range path, unique = range size,
++ *    unique refs in vertex order;
++ *  - range wider than the count: the hash path (unique = distinct refs);
++ *  - mixed base indices: the hash path;
++ *  - many random index lists of both kinds keep the invariant.
++ * Synthetic indices only. Build: as test_vertex_fetch_plan.c in the CI. */
++#include "rsx_vertex_compact.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int checks, failures;
++#define T(c, ...) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static u32 rng = 12345u;
++static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++
++/* Remap a copy of `src` and check the invariant; returns the unique count. */
++static u32 remap_check(rsx_vertex_remap* r, const rsx_vertex_ref* src, u32 n, const char* what)
++{
++    rsx_vertex_ref* refs = (rsx_vertex_ref*)malloc(n * sizeof *refs);
++    memcpy(refs, src, n * sizeof *refs);
++    u32 unique = 0;
++    const int ok = rsx_vertex_remap_build(r, refs, n, &unique);
++    int inv = ok && unique >= 1 && unique <= n;
++    for (u32 i = 0; inv && i < n; i++) {
++        const u32 u = rsx_vertex_remap_index(r, i);
++        inv = u < unique && refs[u].vertex_id == src[i].vertex_id && refs[u].base_index == src[i].base_index;
++    }
++    T(inv, "%s: every reference is recovered through the remap", what);
++    free(refs);
++    return unique;
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_VTX_RANGE_REMAP", "1", 1);
++    rsx_vertex_remap r; memset(&r, 0, sizeof r);
++
++    /* A quad list over vertices 100..103 as two triangles: range 4 <= 6. */
++    const rsx_vertex_ref quad[6] = { {100,7},{101,7},{102,7},{102,7},{101,7},{103,7} };
++    {
++        rsx_vertex_ref refs[6]; memcpy(refs, quad, sizeof refs);
++        u32 unique = 0;
++        T(rsx_vertex_remap_build(&r, refs, 6, &unique) && unique == 4, "dense draw: unique = range (4), got %u", unique);
++        T(refs[0].vertex_id == 100 && refs[3].vertex_id == 103 && refs[2].base_index == 7,
++          "the unique references are the range in vertex order");
++        remap_check(&r, quad, 6, "dense draw");
++    }
++    /* A range with a hole: 10, 12 (11 unused) over 4 references -> range 3 < 4. */
++    {
++        const rsx_vertex_ref hole[4] = { {10,0},{12,0},{10,0},{12,0} };
++        T(remap_check(&r, hole, 4, "range with a hole") == 3, "a hole inside the range is fetched too");
++    }
++    /* Range equal to the count must NOT take the range path: the engine reads
++     * unique == count as "unchanged, draw in order". {2,0,1} keeps its order. */
++    {
++        const rsx_vertex_ref same[3] = { {2,0},{0,0},{1,0} };
++        rsx_vertex_ref refs[3]; memcpy(refs, same, sizeof refs);
++        u32 unique = 0;
++        T(rsx_vertex_remap_build(&r, refs, 3, &unique) && unique == 3 &&
++          refs[0].vertex_id == 2 && refs[1].vertex_id == 0 && refs[2].vertex_id == 1,
++          "all-distinct references with range == count stay in their order");
++        const rsx_vertex_ref gap[3] = { {0,0},{0,0},{2,0} };   /* range 3 == count, 1 unused */
++        memcpy(refs, gap, sizeof refs);
++        T(rsx_vertex_remap_build(&r, refs, 3, &unique) && unique == 2,
++          "range == count with a repeat uses the hash path (2 distinct), not a range with a hole");
++    }
++    /* Wider than the count: 0 and 1000 -> hash path, 2 distinct. */
++    {
++        const rsx_vertex_ref wide[3] = { {0,0},{1000,0},{0,0} };
++        T(remap_check(&r, wide, 3, "wide range") == 2, "a wide range falls back to the hash path");
++    }
++    /* Mixed base indices -> hash path. */
++    {
++        const rsx_vertex_ref mixed[4] = { {5,0},{5,1},{6,0},{5,0} };
++        T(remap_check(&r, mixed, 4, "mixed bases") == 3, "mixed base indices fall back to the hash path");
++    }
++    /* Random lists, dense and sparse, single and mixed base. */
++    for (int t = 0; t < 2000; t++) {
++        const u32 n = 2u + rnd() % 3000u;
++        const u32 spread = (t & 1) ? 1u + rnd() % n : 1u + rnd() % (8u * n);
++        const u32 lo = rnd() % 100000u;
++        rsx_vertex_ref* src = (rsx_vertex_ref*)malloc(n * sizeof *src);
++        const int mixed = (t % 7) == 0;
++        for (u32 i = 0; i < n; i++) {
++            src[i].vertex_id = lo + rnd() % spread;
++            src[i].base_index = mixed ? (rnd() & 1u) : 3u;
++        }
++        remap_check(&r, src, n, "random list");
++        free(src);
++    }
++    rsx_vertex_remap_destroy(&r);
++    printf("vertex range remap checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

@@ -1,0 +1,202 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c11057fb..59d7ff4d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1078,6 +1078,35 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_depth_as_color PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Colour copies inside the draw batch (PS3RECOMP_VK_BATCH_COLOR_COPY).
++            add_executable(test_vulkan_batch_copy
++                libs/video/tests/test_vulkan_batch_copy.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_batch_copy.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_batch_copy PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_batch_copy PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_batch_copy PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_batch_copy PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_batch_copy PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1103,6 +1132,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_rp_merge PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_batch_copy PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_batch_copy PROPERTIES LINKER_LANGUAGE CXX)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_depth_as_color PRIVATE
+                     glslang::glslang-default-resource-limits)
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 8a0ae7ad..e53ebd92 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3646,7 +3646,19 @@ static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+     o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h; o->rs = t->rs;
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    /* Opt-in PS3RECOMP_VK_BATCH_COLOR_COPY=1: the copy joins the open draw
++     * batch, as the depth snapshot does, instead of flushing the batch and
++     * waiting twice (vk_begin, then its own submit). Ordered after every draw
++     * recorded so far by the full barrier; the draws that sample the copy come
++     * after it in the same command buffer. A pooled image reused here may still
++     * be sampled by earlier draws of this batch: the barrier keeps those first. */
++    static int batch_copy = -1;
++    if (batch_copy < 0) { const char* e = getenv("PS3RECOMP_VK_BATCH_COLOR_COPY"); batch_copy = e && *e && atoi(e) != 0; }
++    const int batched = batch_copy && vk_eb_active();
++    if (batched) {
++        if (!s_eb_pending && vk_begin()) { vk_eng_release(user, hd); return 0; }
++        vk_cmd_after_everything(s_vk.cmd);
++    } else if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3660,6 +3672,10 @@ static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h
+                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+     /* The copy, made visible to whatever samples it next. */
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (batched) {
++        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
++        return hd;
++    }
+     if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
+     return hd;
+ }
+diff --git a/libs/video/tests/test_vulkan_batch_copy.c b/libs/video/tests/test_vulkan_batch_copy.c
+new file mode 100644
+index 00000000..88549f90
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_batch_copy.c
+@@ -0,0 +1,108 @@
++/* Vulkan batched colour copy (PS3RECOMP_VK_BATCH_COLOR_COPY=1, with
++ * VK_DRAW_BATCH=1 and PS3RECOMP_VK_RP_MERGE=1): a colour snapshot joins the
++ * open batch instead of flushing and waiting, and still captures the target
++ * exactly as the work recorded before it left it:
++ *  - no submission happens for the copy;
++ *  - clears and draws recorded after the copy do not leak into it;
++ *  - a draw still in an open (merged) render pass is in the copy.
++ * Needs a Vulkan device (lavapipe in CI); skips without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++static const char* PS =
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 { return i.col; }\n";
++
++enum { W = 32, H = 16 };
++
++static void quad(float* v, float r, float g, float b)
++{
++    static const float p[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++    for (int i = 0; i < 6; i++) {
++        float* o = v + i * 8;
++        o[0] = p[i][0]; o[1] = p[i][1]; o[2] = 0; o[3] = 1; o[4] = r; o[5] = g; o[6] = b; o[7] = 1;
++    }
++}
++
++static int all(const u8* px, u8 r, u8 g, u8 b)
++{
++    for (u32 i = 0; i < W * H; i++)
++        if (px[i * 4] != r || px[i * 4 + 1] != g || px[i * 4 + 2] != b) return 0;
++    return 1;
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    setenv("VK_DRAW_BATCH", "1", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    setenv("PS3RECOMP_VK_BATCH_COLOR_COPY", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "batched copy synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    const u32 a = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs); rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp); lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    CHECK(a && pipe && vk_eb_on(), "target, pipeline, batching");
++    if (!(a && pipe)) { printf("batched copy checks=%d failures=%d\n", checks, failures); return 1; }
++    static float blue[48], green[48];
++    quad(blue, 0, 0, 1); quad(green, 0, 1, 0);
++    static u8 out[W * H * 4];
++    const float red[4] = { 1, 0, 0, 1 }, black[4] = { 0, 0, 0, 1 }, white[4] = { 1, 1, 1, 1 };
++
++    /* 1. The copy is batched, and later work does not leak into it. */
++    vk_eng_submit_and_wait(NULL, 0);
++    vk_eng_clear_color(NULL, a, red);
++    const unsigned long long flushes0 = s_eb.flushes;
++    const u32 c1 = vk_eng_color_snapshot(NULL, a);
++    CHECK(c1 && s_eb_pending > 0 && s_eb.flushes == flushes0, "the copy joins the open batch (no submission)");
++    vk_eng_clear_color(NULL, a, white);
++    vk_eng_bind_targets(NULL, &a, 1, 0);
++    vk_eng_bind_pipeline(NULL, pipe);
++    vk_eng_set_viewport(NULL, 0, 0, W, H);
++    vk_eng_set_scissor(NULL, 0, 0, W, H);
++    vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, green, 6, 32, NULL, 0);
++    vk_eng_submit_and_wait(NULL, 0);
++    vk_eng_readback(NULL, c1, 0, 0, W, H, out, W * 4);
++    CHECK(all(out, 255, 0, 0), "the copy holds the target as it was (red), not the later clear or draw");
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    CHECK(all(out, 0, 255, 0), "and the target got the later draw (green)");
++
++    /* 2. A draw still in an open merged pass is in the copy. */
++    vk_eng_clear_color(NULL, a, black);
++    vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, blue, 6, 32, NULL, 0);
++    CHECK(s_rpm.open, "the draw's pass is still open");
++    const u32 c2 = vk_eng_color_snapshot(NULL, a);
++    CHECK(c2 && !s_rpm.open, "the copy ends the open pass");
++    vk_eng_clear_color(NULL, a, black);
++    vk_eng_submit_and_wait(NULL, 0);
++    vk_eng_readback(NULL, c2, 0, 0, W, H, out, W * 4);
++    CHECK(all(out, 0, 0, 255), "the copy includes the draw recorded before it (blue)");
++
++    vk_eng_release(NULL, c1);
++    vk_eng_release(NULL, c2);
++    printf("batched copy checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
