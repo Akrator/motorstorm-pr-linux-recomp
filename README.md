@@ -34,7 +34,7 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Audio | Works | Heard on the host (output configuration fixed in patch 0004) |
 | Game controller | Untested | Keyboard only so far |
 | Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
-| Race loading time | Needs work | About three minutes to load a race; profiling is the next task |
+| Race loading time | Works | About 10 s instead of 100 s in headless runs; patch 0020 (real `sys_lwcond` wake-ups), default on (`PS3RECOMP_LWCOND_WAKE=0` disables) |
 | Performance and frame rate | Untested | Not measured |
 | Higher resolutions than 1280×720 | Planned | Not implemented; the renderer runs at the game's native resolution and the window scales it |
 | Trophies | Untested | |

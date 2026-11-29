@@ -514,6 +514,17 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_VK_ANISO", "16", 0);
 #endif
     }
+    /* Its race loader hands work between threads through sys_lwcond. The
+     * signals were no-ops and every wait slept 1 ms, so a race took about
+     * 100 s to load with the CPU mostly idle; with real wake-ups it loads in
+     * about 10 s (ps3recomp patch 0020). Off with PS3RECOMP_LWCOND_WAKE=0. */
+    if (!getenv("PS3RECOMP_LWCOND_WAKE")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_LWCOND_WAKE", "1");
+#else
+        setenv("PS3RECOMP_LWCOND_WAKE", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

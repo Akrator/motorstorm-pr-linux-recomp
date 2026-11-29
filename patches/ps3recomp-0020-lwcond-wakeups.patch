@@ -1,0 +1,210 @@
+diff --git a/runtime/ppu/lwcond_wake.h b/runtime/ppu/lwcond_wake.h
+new file mode 100644
+index 00000000..37bf7bc2
+--- /dev/null
++++ b/runtime/ppu/lwcond_wake.h
+@@ -0,0 +1,69 @@
++/* Wake-ups for sys_lwcond (PS3RECOMP_LWCOND_WAKE=1).
++ *
++ * sys_lwcond_wait used to release its lwmutex, Sleep(1) and take it back, and
++ * the signals were no-ops: every hand-off through a lightweight condition
++ * variable cost about a millisecond whether or not it had been signalled.
++ * MotorStorm: Pacific Rift's race loader hands work between threads that way
++ * -- its main thread sat in sys_lwcond_wait in 25 of 26 stack samples over a
++ * 100-second load, with the CPU mostly idle.
++ *
++ * Here a signal wakes the waiters at once. Each condition variable (by guest
++ * address, hashed into buckets) has a generation; a waiter notes it BEFORE it
++ * releases the lwmutex, so a signal that comes in between still counts, then
++ * waits until the generation moves or `max_us` passes. The cap keeps the old
++ * bound: a waiter is never later than before, and callers already tolerate a
++ * return without a signal, since the old wait returned after 1 ms regardless.
++ * Two variables sharing a bucket only cause an extra early return.
++ *
++ * Header-only and free of guest state, so the timing can be tested alone. */
++#pragma once
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++
++namespace lwcond_wake {
++
++enum { BUCKETS = 1024 };
++
++struct Bucket {
++    std::mutex m;
++    std::condition_variable c;
++    uint64_t gen = 0;
++};
++
++inline Bucket& bucket(uint32_t addr)
++{
++    static Bucket b[BUCKETS];
++    return b[(addr * 2654435761u) >> 22 & (BUCKETS - 1)];
++}
++
++/* The generation to wait past; take it before releasing the lwmutex. */
++inline uint64_t snapshot(uint32_t addr)
++{
++    Bucket& b = bucket(addr);
++    std::lock_guard<std::mutex> l(b.m);
++    return b.gen;
++}
++
++/* Until a signal after `seen`, or max_us. True when signalled. */
++inline bool wait(uint32_t addr, uint64_t seen, uint64_t max_us)
++{
++    Bucket& b = bucket(addr);
++    std::unique_lock<std::mutex> l(b.m);
++    return b.c.wait_for(l, std::chrono::microseconds(max_us), [&] { return b.gen != seen; });
++}
++
++/* sys_lwcond_signal / _signal_all / _signal_to: wake every waiter on the
++ * bucket; each re-checks its own predicate in guest code. */
++inline void signal(uint32_t addr)
++{
++    Bucket& b = bucket(addr);
++    {
++        std::lock_guard<std::mutex> l(b.m);
++        b.gen++;
++    }
++    b.c.notify_all();
++}
++
++} // namespace lwcond_wake
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 64a34c27..845d5667 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -11,6 +11,7 @@
+  * without hand-written NID literals.
+  */
+ #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
++#include "lwcond_wake.h"
+ #include "ppu_recomp.h"     /* ppu_context */
+ #include "ps3emu/nid.h"     /* ps3_compute_nid */
+ #include <stdint.h>
+@@ -467,9 +468,29 @@ static void sys_lwcond_create(ppu_context* ctx)
+     ctx->gpr[3] = 0;
+ }
+ static void sys_lwcond_destroy(ppu_context* ctx)    { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal(ppu_context* ctx)     { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal_all(ppu_context* ctx) { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal_to(ppu_context* ctx)  { ctx->gpr[3] = 0; }
++/* PS3RECOMP_LWCOND_WAKE=1 (off by default): signals wake the waiters at once
++ * instead of being no-ops (lwcond_wake.h). Off, a wait sleeps 1 ms as before. */
++static int lwcond_wake_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_LWCOND_WAKE"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++static void sys_lwcond_signal(ppu_context* ctx)
++{
++    if (lwcond_wake_on()) lwcond_wake::signal((uint32_t)ctx->gpr[3]);
++    ctx->gpr[3] = 0;
++}
++static void sys_lwcond_signal_all(ppu_context* ctx)
++{
++    if (lwcond_wake_on()) lwcond_wake::signal((uint32_t)ctx->gpr[3]);
++    ctx->gpr[3] = 0;
++}
++static void sys_lwcond_signal_to(ppu_context* ctx)
++{
++    if (lwcond_wake_on()) lwcond_wake::signal((uint32_t)ctx->gpr[3]);
++    ctx->gpr[3] = 0;
++}
+ /* Now that the lwmutex is REAL, a no-op wait that keeps holding it deadlocks the
+  * signaler. Release the paired lwmutex, wait briefly, reacquire (poll-style: the
+  * guest's while(!predicate) loop re-checks; signalers stay no-ops). Handles the
+@@ -485,8 +506,15 @@ static void sys_lwcond_wait(ppu_context* ctx)
+         vm_write32(lwmutex + LWM_RECUR, 0);
+         vm_write32(lwmutex + LWM_OWNER, 0);
+         ppu_thread_note_block(ctx->thread_id);
+-        lwm_release(sl);
+-        Sleep(1);
++        if (lwcond_wake_on()) {
++            /* The generation before the release, so a signal in between counts. */
++            const uint64_t seen = lwcond_wake::snapshot(lwcond);
++            lwm_release(sl);
++            lwcond_wake::wait(lwcond, seen, 1000);   /* never later than the old Sleep(1) */
++        } else {
++            lwm_release(sl);
++            Sleep(1);
++        }
+         lwm_acquire(sl, 0);
+         vm_write32(lwmutex + LWM_OWNER, own);
+         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
+diff --git a/runtime/ppu/tests/test_lwcond_wake.cpp b/runtime/ppu/tests/test_lwcond_wake.cpp
+new file mode 100644
+index 00000000..013df29e
+--- /dev/null
++++ b/runtime/ppu/tests/test_lwcond_wake.cpp
+@@ -0,0 +1,66 @@
++// lwcond_wake.h: a signalled waiter wakes promptly instead of at its cap; an
++// unsignalled one returns at the cap; a signal between the snapshot and the
++// wait is not lost; a signal on another bucket does not wake it.
++// Build: c++ -std=c++17 -O1 -pthread -I runtime/ppu runtime/ppu/tests/test_lwcond_wake.cpp
++#include "lwcond_wake.h"
++#include <chrono>
++#include <cstdio>
++#include <thread>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; std::fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++static double ms_since(std::chrono::steady_clock::time_point t0)
++{
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++}
++
++int main()
++{
++    using namespace std::chrono_literals;
++    const uint32_t A = 0x00C6AA78u;
++
++    /* Signalled after 20 ms: wakes then, not at the 200 ms cap. */
++    {
++        bool woke = false;
++        double took = 0;
++        const uint64_t seen = lwcond_wake::snapshot(A);
++        std::thread w([&] {
++            const auto t0 = std::chrono::steady_clock::now();
++            woke = lwcond_wake::wait(A, seen, 200000);
++            took = ms_since(t0);
++        });
++        std::this_thread::sleep_for(20ms);
++        lwcond_wake::signal(A);
++        w.join();
++        T(woke, "a signal wakes the waiter");
++        T(took >= 15.0 && took < 100.0, "the waiter wakes at the signal, not at its cap");
++    }
++    /* No signal: back at the cap, unsignalled. */
++    {
++        const auto t0 = std::chrono::steady_clock::now();
++        const bool woke = lwcond_wake::wait(A, lwcond_wake::snapshot(A), 5000);
++        const double took = ms_since(t0);
++        T(!woke && took >= 4.5, "without a signal the wait lasts its cap");
++    }
++    /* A signal after the snapshot but before the wait still counts. */
++    {
++        const uint64_t seen = lwcond_wake::snapshot(A);
++        lwcond_wake::signal(A);
++        const auto t0 = std::chrono::steady_clock::now();
++        const bool woke = lwcond_wake::wait(A, seen, 200000);
++        T(woke && ms_since(t0) < 50.0, "a signal before the wait is not lost");
++    }
++    /* Another bucket's signal does not end this wait. */
++    {
++        uint32_t B = A + 4;
++        while (&lwcond_wake::bucket(B) == &lwcond_wake::bucket(A)) B += 4;
++        const uint64_t seen = lwcond_wake::snapshot(A);
++        std::thread s([&] { std::this_thread::sleep_for(2ms); lwcond_wake::signal(B); });
++        const bool woke = lwcond_wake::wait(A, seen, 20000);
++        s.join();
++        T(!woke, "a signal on another bucket does not wake this one");
++    }
++    std::printf("lwcond wake checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

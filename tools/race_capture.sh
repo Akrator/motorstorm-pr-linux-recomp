@@ -4,6 +4,10 @@
 # frame with RSX_ENGINE_FRAME_CHAIN once frames reach race size.
 # usage: tools/race_capture.sh [label] [extra VAR=value ...]
 #   e.g. tools/race_capture.sh subrect PS3RECOMP_ENG_FEEDBACK_SUBRECT=1
+# PROFILE_STACKS=1 (in the caller's environment) runs the game under gdb with
+# tools/stack_sampler.py and samples every thread's stack during the race
+# loading screen into <dir>/stacks.txt. <dir>/timing.txt gets the loading time
+# (vehicle confirmed -> first race-sized frame), with 1 s resolution.
 # Prints the evidence directory on the last line. Exit 0 = frame captured.
 set -u
 cd "$(dirname "$0")/.." || exit 2
@@ -14,7 +18,12 @@ mkdir -p "$out/shaders"; : > "$out/pad.txt"
 # Silent: SDL's dummy audio driver still consumes the stream in real time, so
 # the title's audio pacing is unchanged (unlike PS3_NO_AUDIO, which sends it
 # down its no-audio path). Pass SDL_AUDIODRIVER=<driver> to hear it.
+launcher=()
+if [ -n "${PROFILE_STACKS:-}" ]; then
+    launcher=(gdb -q -batch -x "$PWD/tools/stack_sampler.py" --args)
+fi
 env "PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash" "PS3_VFS_ROOT=$PWD/disc" \
+    "STACK_SAMPLER_FLAG=$out/sample.on" "STACK_SAMPLER_OUT=$out/stacks.txt" \
     SDL_AUDIODRIVER=dummy \
     PS3RECOMP_VK_GUEST_PROGRAMS=1 \
     "PS3RECOMP_VK_DUMP=$out/live.ppm" PS3RECOMP_VK_DUMP_EVERY=30 \
@@ -24,15 +33,22 @@ env "PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash" "PS3_VFS_ROOT=$PWD/disc" \
     PS3RECOMP_ENG_WRITEBACK_SMALL=4096 \
     "RSX_ENGINE_SHADER_DUMP=$out/shaders" \
     "$@" \
-    timeout --kill-after=5s 1800s ./port/build/MyGameRecomp "$PWD/game/EBOOT.ELF" > "$out/boot.log" 2>&1 &
+    timeout --kill-after=5s 1800s "${launcher[@]}" ./port/build/MyGameRecomp "$PWD/game/EBOOT.ELF" > "$out/boot.log" 2>&1 &
 game=$!
+# The menu clock starts when the game itself prints, not at launch (gdb, or a
+# slow disk, delays the first frame by a varying amount).
+for _ in $(seq 1 180); do
+    grep -q "ps3recomp game runner" "$out/boot.log" 2>/dev/null && break
+    kill -0 $game 2>/dev/null || break
+    sleep 1
+done
 press() { echo "$1 ${2:-}" > "$out/pad.txt"; }
 # seconds since start : button (CROSS 0x4000, DOWN 0x0040 held 4 reports)
 # intro skip, Zeitfahren, Freies Spiel, settings, opponents, motorbike. Gaps are
 # wide because a press during a menu transition is lost and the path drifts.
 script=( "25:0x4000" "40:0x0040:4" "48:0x4000" "60:0x0040:4" "68:0x4000" "80:0x4000" "92:0x4000" "104:0x4000" )
 mkdir -p "$out/steps"
-t0=$(date +%s); i=0; status=1
+t0=$(date +%s); i=0; status=1; load_start=0; load_end=0
 while kill -0 $game 2>/dev/null; do
     now=$(( $(date +%s) - t0 ))
     if [ $i -lt ${#script[@]} ]; then
@@ -40,9 +56,16 @@ while kill -0 $game 2>/dev/null; do
         if [ $now -ge $at ]; then
             cp "$out/live.ppm" "$out/steps/$(printf %02d $i)_before_${mask}.ppm" 2>/dev/null
             press "$mask" "${hold:-}"; i=$((i+1))
+            if [ $i -eq ${#script[@]} ]; then          # vehicle confirmed: the race loads
+                load_start=$(date +%s); : > "$out/sample.on"
+            fi
         fi
     elif [ $((now % 15)) -eq 0 ]; then
         press 0x4000      # skip the fly-by; boost in the race
+    fi
+    if [ $load_start -gt 0 ] && [ $load_end -eq 0 ] && grep -q "frame chain: first frame of" "$out/boot.log"; then
+        load_end=$(date +%s); rm -f "$out/sample.on"
+        echo "race loading: $((load_end - load_start)) s (vehicle confirmed -> first race-sized frame)" > "$out/timing.txt"
     fi
     if grep -q "frame chain: frame .* written" "$out/boot.log"; then status=0; break; fi
     if grep -q "frame chain: cannot write" "$out/boot.log"; then break; fi
@@ -50,9 +73,20 @@ while kill -0 $game 2>/dev/null; do
     sleep 1
 done
 cp "$out/live.ppm" "$out/last_live.ppm" 2>/dev/null
-child=$(pgrep -P $game -x MyGameRecomp)       # only the process this script started
+rm -f "$out/sample.on"
+# Only the game this script started: a MyGameRecomp below $game (directly, or
+# under gdb).
+child=""
+for p in $(pgrep -x MyGameRecomp); do
+    a=$p
+    while [ -n "$a" ] && [ "$a" -gt 1 ]; do
+        a=$(ps -o ppid= -p "$a" | tr -d ' ')
+        [ "$a" = "$game" ] && { child="$child $p"; break; }
+    done
+done
 kill $game $child 2>/dev/null; sleep 3
 [ -n "$child" ] && kill -9 $child 2>/dev/null; wait $game 2>/dev/null
+[ -f "$out/timing.txt" ] && cat "$out/timing.txt" >&2
 rm -f "$out/live.ppm"
 grep "frame chain" "$out/boot.log" >&2
 echo "$out"

@@ -950,3 +950,26 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   running. Hypothesis: sleep-polling waits (SPU/PPU work queues or the title's timer waits) add latency per loading
   step. `perf` cannot attach to a running game (yama `ptrace_scope` = 1); next, the game is launched as a child of a
   gdb stack sampler to see which code sleeps.
+- **Loading time FIXED (patch 0020, 2026-11-29): 102 s → 10–11 s.**
+  - Baseline without a profiler: 102 s from the vehicle confirm to the first race-sized frame
+    (`runs/race-chain-polltop-*`; 104 s under gdb in `runs/race-chain-loadprof-P3h0TTan`).
+  - New tools:
+    - `tools/stack_sampler.py`: gdb as the parent, timer → SIGUSR2, `handle SIGUSR2 stop print nopass`. Three
+      pitfalls: gdb holds the Python GIL during `run`, it swallows an external SIGSTOP, and `noprint` implies
+      `nostop`.
+    - `tools/race_capture.sh`: `PROFILE_STACKS=1`, the menu clock starts at the game's first output, and
+      `timing.txt` records the loading time.
+  - Findings:
+    - The steady usleep pollers (tids 12, 15–18, 2, 20) are service threads, identical while racing.
+    - The main thread was in `sys_lwcond_wait` in 25/26 stack samples, with ~8 other threads waiting there too.
+    - In `ppu_sysprx.cpp` the lwcond signals were no-ops and the wait was release → `Sleep(1)` → reacquire, so every
+      hand-off cost ~1 ms.
+  - **Fix `PS3RECOMP_LWCOND_WAKE=1`** (`runtime/ppu/lwcond_wake.h`): per-address generations in hashed buckets with a
+    host condvar. The wait snapshots the generation before releasing the lwmutex, then waits for a change or 1 ms
+    (never later than before); signal / signal_all / signal_to bump the generation and notify.
+  - Test `runtime/ppu/tests/test_lwcond_wake.cpp`: 5 checks; a mutation is caught.
+  - **Result:** race loading 11 s and 10 s (`runs/race-chain-lwwake-fFsNMi62`, `runs/race-chain-lwwake2-2aieChiv`),
+    normal picture, no resync.
+  - The runner enables it by default (`port/main.cpp`).
+- Defaults-only check `runs/race-chain-defaults20-*`: race loading **9 s** without setting the variable (the runner's
+  default is active), normal picture, no resync.
