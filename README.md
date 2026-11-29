@@ -13,8 +13,6 @@ Work in progress: the game boots, the menus work and a race renders, but nothing
 yet. Rendering fixes are kept in `patches/` as changes against ps3recomp, and the runner enables the ones the
 race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log.
 
-"Headless" means verified in an automated capture without a window, not yet seen on a host screen.
-
 | Area | State | How it was checked |
 |---|---|---|
 | Build: lift and compile on Linux x86-64 | Works | Local builds |
@@ -23,13 +21,14 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Menu text and layout | Works | On screen (patch 0014) |
 | Keyboard input, menu navigation | Works | On screen; SDL uses physical key positions (on QWERTZ, **Y** confirms, arrows move) |
 | Entering a race (Free Play, Kanaloa Bay) | Works | On screen and in scripted headless runs |
-| Race exposure (was a nearly white picture) | Fixed, headless only | Patch 0015, default on (`PS3RECOMP_ENG_WRITEBACK_SMALL=0` disables) |
-| Race motion blur (was a grainy background) | Fixed, headless only | Patch 0016, default on (`PS3RECOMP_FP_HR_ALIAS=0` disables) |
-| Dark strip at the right edge of the race | In progress | Cause found (cropped post-process reads); opt-in fix under test |
+| Race exposure (was a nearly white picture) | Works | On screen; patch 0015, default on (`PS3RECOMP_ENG_WRITEBACK_SMALL=0` disables) |
+| Race motion blur (was a grainy background) | Works | On screen; patch 0016, default on (`PS3RECOMP_FP_HR_ALIAS=0` disables) |
+| Right edge of the race picture (was a dark strip) | Works | On screen; patch 0017, default on (`PS3RECOMP_ENG_SAMPLE_SUBRECT=0` disables) |
+| Race textures | Partly wrong | On screen: some surfaces still show placeholder textures; not investigated yet |
 | Driving a full race to the finish | Untested | Only the start and a few seconds of racing |
 | Other tracks, vehicles, weather and time of day | Untested | |
 | Festival (career), time trial, split screen | Untested | |
-| Audio | Untested | Output configuration was fixed (patch 0004); sound not verified |
+| Audio | Works | Heard on the host (output configuration fixed in patch 0004) |
 | Game controller | Untested | Keyboard only so far |
 | Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
 | Performance and frame rate | Untested | Not measured |

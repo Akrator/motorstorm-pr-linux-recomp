@@ -1,0 +1,635 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index a0d0fee3..9dc7ddaf 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -119,6 +119,10 @@ typedef struct {
+     rsx_be_format fmt;
+     u32 handle;
+     u32 feedback;          /* last immutable own-target copy, engine-owned */
++    u32 feedback_sub;      /* last cropped own-target copy (PS3RECOMP_ENG_FEEDBACK_SUBRECT) */
++    u32 sample_sub;        /* cropped copy for reads by other passes (PS3RECOMP_ENG_SAMPLE_SUBRECT) */
++    u32 sample_sub_w, sample_sub_h;
++    u64 sample_sub_serial; /* color_serial + 1 the copy was taken at; 0 = none/invalid */
+     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
+     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
+     int guest_dirty;        /* rendered since guest memory last got a copy   */
+@@ -935,6 +939,9 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                        slot < g.n_surfaces && s->handle != 0);
+     }
+     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
++    if (s->feedback_sub) { g.be->texture_release(g.be->user, s->feedback_sub); s->feedback_sub = 0; }
++    if (s->sample_sub) { g.be->texture_release(g.be->user, s->sample_sub); s->sample_sub = 0; }
++    s->sample_sub_serial = 0;
+     s->feedback_pass = 0;
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     s->location = location; s->offset = offset;
+@@ -1170,7 +1177,8 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
+                 eng_nonzero_pixels(rows, w * h, 4u));
+     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+-    g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
++    g.surfaces[slot].feedback_pass = 0;
++    g.surfaces[slot].sample_sub_serial = 0;   /* a cropped copy no longer shows the surface */   /* a shared own-target copy no longer shows the target */
+ }
+ 
+ static u32 eng_current_surface(void)
+@@ -2959,6 +2967,86 @@ static int eng_color_feedback_compatible(const eng_surface* s,
+     return row && sp >= row && tp == sp;
+ }
+ 
++/* A texture that starts at the target's base with the target's own row pitch
++ * but fewer columns or rows (the 2556x719 read of a 2560x720 target in
++ * MotorStorm: Pacific Rift) addresses texel (x, y) at base + y * pitch +
++ * x * bpp: target pixel (x, y). Its sampled image is therefore the target's
++ * top-left w x h region, and coordinates -- normalised over w and h, or
++ * unnormalised texels -- and edge clamping all apply to that region, never
++ * to the whole target. Everything else must match as for a full read.
++ * Returns 1 with the region's size in wh[2], or 0. A zero texture pitch
++ * means packed rows of the TEXTURE's width, which differs from the target's
++ * rows, so it is not this layout. */
++static int eng_color_feedback_subrect(const eng_surface* s, const rsx_dsp_texture* t,
++                                      const rsx_dsp_surface* sf, u32 wh[2])
++{
++    if (!t->width || !t->height || t->width > s->w || t->height > s->h) return 0;
++    if (t->width == s->w && t->height == s->h) return 0;   /* a full read, not a crop */
++    if (!t->pitch || !s->pitch || t->pitch != s->pitch) return 0;
++    eng_surface full = *s;
++    rsx_dsp_texture same = *t;
++    same.width = s->w;
++    same.height = s->h;
++    if (!eng_color_feedback_compatible(&full, &same, sf)) return 0;
++    wh[0] = t->width;
++    wh[1] = t->height;
++    return 1;
++}
++
++/* PS3RECOMP_ENG_FEEDBACK_SUBRECT=1 (off by default): an own-target read of
++ * that layout samples a cropped copy (eng_color_feedback_subrect) instead of
++ * dropping the draw. */
++static int s_feedback_subrect = -1;      /* -1 unread; tests reset it */
++static int eng_feedback_subrect_on(void)
++{
++    if (s_feedback_subrect < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_FEEDBACK_SUBRECT");
++        s_feedback_subrect = e && *e && atoi(e) != 0;
++    }
++    return s_feedback_subrect;
++}
++
++/* A texture over ANOTHER pass's colour surface that names only its top-left
++ * w x h region: same base and non-zero pitch, the same texel layout, linear,
++ * 2D, one level, and no larger than the surface. MotorStorm: Pacific Rift
++ * renders its scene into 1265x711 of a 1280x720 target (2530x711 of the
++ * 2x1 AA surface) and its post passes read 1266x712 and 2532x712 textures of
++ * them; sampled through the whole surface, normalised coordinates span 1280
++ * and the right edge shows the never-rendered columns. Returns 1 with the
++ * region's size in wh[2]. */
++static int eng_sample_subrect(const eng_surface* s, const rsx_dsp_texture* t, u32 wh[2])
++{
++    const u32 base = t->format & 0x9fu;
++    u32 bpp = 0;
++    switch (s->fmt) {
++    case RSX_BE_FMT_R8G8B8A8:      if (base == 0x85u) bpp = 4;  break;
++    case RSX_BE_FMT_R16G16B16A16F: if (base == 0x9au) bpp = 8;  break;
++    case RSX_BE_FMT_R32G32B32A32F: if (base == 0x9bu) bpp = 16; break;
++    case RSX_BE_FMT_R32F:          if (base == 0x9cu) bpp = 4;  break;
++    default: break;
++    }
++    if (!bpp || !(t->format & 0x20u) || t->dimension != 2 || t->cubemap ||
++        t->mipmaps > 1 || t->depth > 1 || !t->width || !t->height) return 0;
++    if (t->width > s->w || t->height > s->h) return 0;
++    if (t->width == s->w && t->height == s->h) return 0;      /* a whole read */
++    if (!t->pitch || !s->pitch || t->pitch != s->pitch || s->pitch < s->w * bpp) return 0;
++    wh[0] = t->width;
++    wh[1] = t->height;
++    return 1;
++}
++
++/* PS3RECOMP_ENG_SAMPLE_SUBRECT=1 (off by default): such a read samples a
++ * cropped copy of the region (eng_sample_subrect), kept per surface version. */
++static int s_sample_subrect = -1;        /* -1 unread; tests reset it */
++static int eng_sample_subrect_on(void)
++{
++    if (s_sample_subrect < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_SAMPLE_SUBRECT");
++        s_sample_subrect = e && *e && atoi(e) != 0;
++    }
++    return s_sample_subrect;
++}
++
+ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+                                        const rsx_dsp_texture* t)
+ {
+@@ -3034,6 +3122,11 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+ {
+     u32 mask = 0;
+     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
++    /* Cropped copies taken for this draw, and their size: two units reading
++     * the same crop share one; a second, different crop of the same target
++     * in one draw is rejected rather than releasing the first while bound. */
++    u32 sub[RSX_BE_MAX_COLOR_TARGETS] = {0}, sub_wh[RSX_BE_MAX_COLOR_TARGETS][2] = {{0}};
++    u32 sub_owner[RSX_BE_MAX_TEXTURES] = {0};   /* surface slot + 1 of a unit's cropped copy */
+     eng_pass_note(target_slots, n_targets);
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         rsx_dsp_texture t;
+@@ -3105,25 +3198,46 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             eng_surface* s = &g.surfaces[surface_at];
+             rsx_dsp_surface sf;
+             rsx_dsp_get_surface(&g.rsx, &sf);
+-            if (!eng_color_feedback_compatible(s, &t, &sf))
++            u32 crop[2] = {0, 0};
++            if (!eng_color_feedback_compatible(s, &t, &sf) &&
++                !(eng_feedback_subrect_on() && g.be->color_snapshot_rect &&
++                  eng_color_feedback_subrect(s, &t, &sf, crop)))
+                 return eng_color_feedback_failure(u, s, &t);
+             u32 k = 0;
+             while (k < n_targets && target_slots[k] != (u32)surface_at) k++;
+             if (k == n_targets) return eng_color_feedback_failure(u, s, &t);
+-            if (!feedback[k] && eng_feedback_shared(s)) feedback[k] = s->feedback;
+-            if (!feedback[k]) {
+-                const u32 copy = g.be->color_snapshot(g.be->user, s->handle);
+-                if (!copy) return eng_color_feedback_failure(u, s, &t);
+-                if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
+-                s->feedback = feedback[k] = copy;
+-                s->feedback_pass = g.pass_serial;
++            u32 src;
++            if (crop[0]) {
++                if (sub[k] && (sub_wh[k][0] != crop[0] || sub_wh[k][1] != crop[1]))
++                    return eng_color_feedback_failure(u, s, &t);
++                if (!sub[k]) {
++                    const u32 copy = g.be->color_snapshot_rect(g.be->user, s->handle,
++                                                               0, 0, crop[0], crop[1]);
++                    if (!copy) return eng_color_feedback_failure(u, s, &t);
++                    /* The previous crop belongs to an earlier, recorded draw. */
++                    if (s->feedback_sub) g.be->texture_release(g.be->user, s->feedback_sub);
++                    s->feedback_sub = sub[k] = copy;
++                    sub_wh[k][0] = crop[0];
++                    sub_wh[k][1] = crop[1];
++                }
++                src = sub[k];
++            } else {
++                if (!feedback[k] && eng_feedback_shared(s)) feedback[k] = s->feedback;
++                if (!feedback[k]) {
++                    const u32 copy = g.be->color_snapshot(g.be->user, s->handle);
++                    if (!copy) return eng_color_feedback_failure(u, s, &t);
++                    if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
++                    s->feedback = feedback[k] = copy;
++                    s->feedback_pass = g.pass_serial;
++                }
++                src = feedback[k];
+             }
+             if (g.be->surface_view) {
+-                textures[u] = g.be->surface_view(g.be->user, feedback[k],
++                textures[u] = g.be->surface_view(g.be->user, src,
+                                                t.remap & 0xffffu, t.format);
+                 if (!textures[u]) return eng_color_feedback_failure(u, s, &t);
+             } else if ((t.remap & 0xffffu) == 0xaae4u) {
+-                textures[u] = feedback[k];
++                textures[u] = src;
+             } else {
+                 return eng_color_feedback_failure(u, s, &t);
+             }
+@@ -3140,11 +3254,38 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             continue;
+         }
+         if (sampled >= 0) {
++            eng_surface* ss = &g.surfaces[sampled];
++            u32 src = ss->handle;
++            u32 wh[2];
++            if (eng_sample_subrect_on() && g.be->color_snapshot_rect &&
++                eng_sample_subrect(ss, &t, wh)) {
++                const int fresh = ss->sample_sub && ss->sample_sub_serial == ss->color_serial + 1u &&
++                                  ss->sample_sub_w == wh[0] && ss->sample_sub_h == wh[1];
++                /* Another crop of this surface already bound in this draw
++                 * must not be released under it: keep the whole surface. */
++                int clash = 0;
++                for (u32 v = 0; v < u; v++)
++                    if (ss->sample_sub && textures[v] && sub_owner[v] == (u32)sampled + 1u) clash = 1;
++                if (fresh) {
++                    src = ss->sample_sub;
++                } else if (!clash) {
++                    const u32 copy = g.be->color_snapshot_rect(g.be->user, ss->handle, 0, 0, wh[0], wh[1]);
++                    if (copy) {
++                        /* The old copy belongs to earlier, recorded draws. */
++                        if (ss->sample_sub) g.be->texture_release(g.be->user, ss->sample_sub);
++                        ss->sample_sub = copy;
++                        ss->sample_sub_w = wh[0];
++                        ss->sample_sub_h = wh[1];
++                        ss->sample_sub_serial = ss->color_serial + 1u;
++                        src = copy;
++                    }
++                }
++                if (src != ss->handle) sub_owner[u] = (u32)sampled + 1u;
++            }
+             const u32 view = g.be->surface_view
+-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
+-                                     t.remap & 0xFFFFu, t.format)
++                ? g.be->surface_view(g.be->user, src, t.remap & 0xFFFFu, t.format)
+                 : 0;
+-            textures[u] = view ? view : g.surfaces[sampled].handle;
++            textures[u] = view ? view : src;
+             continue;
+         }
+         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
+@@ -4192,6 +4333,8 @@ void rsx_draw_engine_shutdown(void)
+         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
++        if (g.surfaces[i].feedback_sub) g.be->texture_release(g.be->user, g.surfaces[i].feedback_sub);
++        if (g.surfaces[i].sample_sub) g.be->texture_release(g.be->user, g.surfaces[i].sample_sub);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+     }
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 5b3d235b..69b1c99e 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -272,6 +272,12 @@ typedef struct rsx_draw_backend {
+      * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
+     u32 (*color_snapshot)(void* user, u32 surface);
+ 
++    /* Optional. As color_snapshot, but of the w x h region at (x, y) only,
++     * returned as a w x h texture: a texture that reads a target's top-left
++     * region through the target's own pitch samples exactly that region.
++     * NULL keeps such reads rejected. */
++    u32 (*color_snapshot_rect)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h);
++
+     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
+      * a volume of `depth` slices per level, each slice one upload of decoded
+      * rows. A backend that leaves these NULL gets the first slice as a 2D
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 260f82fd..5db7e338 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3380,23 +3380,25 @@ static void vk_eng_snapshot_pool_drain(void)
+     vk_destroy_buffer(&s_snap_st);
+ }
+ 
+-static u32 vk_eng_color_snapshot(void* user, u32 surface)
++/* The w x h region at (x, y) of a colour target, copied into a new w x h
++ * sampled image (a whole-target snapshot is the region 0, 0, t->w, t->h). */
++static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
+ {
+-    (void)user;
+     const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!t || t->snapshot) return 0;
++    if (!w || !h || x > t->w || y > t->h || w > t->w - x || h > t->h - y) return 0;
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+     int reused = 0;
+     for (u32 i = 0; i < s_snap_pool_n; i++)
+-        if (s_snap_pool[i].fmt == t->fmt && s_snap_pool[i].w == t->w && s_snap_pool[i].h == t->h) {
++        if (s_snap_pool[i].fmt == t->fmt && s_snap_pool[i].w == w && s_snap_pool[i].h == h) {
+             o->im = s_snap_pool[i].im;
+             s_snap_pool[i] = s_snap_pool[--s_snap_pool_n];
+             reused = 1;
+             break;
+         }
+-    if (!reused && vk_create_image(&o->im, t->fmt, t->w, t->h,
++    if (!reused && vk_create_image(&o->im, t->fmt, w, h,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im);
+@@ -3404,15 +3406,16 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+         return 0;
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+-    o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h;
++    o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageCopy c = {
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffset = { (int32_t)x, (int32_t)y, 0 },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .extent = { t->w, t->h, 1 },
++        .extent = { w, h, 1 },
+     };
+     pvkCmdCopyImage(s_vk.cmd, t->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+@@ -3422,6 +3425,17 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+     return hd;
+ }
+ 
++static u32 vk_eng_color_snapshot(void* user, u32 surface)
++{
++    const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
++    return t ? vk_eng_color_copy(user, surface, 0, 0, t->w, t->h) : 0;
++}
++
++static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
++{
++    return vk_eng_color_copy(user, surface, x, y, w, h);
++}
++
+ /* ---- E4: depth snapshots --------------------------------------------------
+  * A depth target read as a texture, which the engine asks for only after a
+  * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
+@@ -4596,6 +4610,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .depth_target_release = vk_eng_depth_target_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .color_snapshot       = vk_eng_color_snapshot,
++    .color_snapshot_rect  = vk_eng_color_snapshot_rect,
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .bind_targets         = vk_eng_bind_targets,
+diff --git a/libs/video/tests/test_color_feedback_subrect.c b/libs/video/tests/test_color_feedback_subrect.c
+new file mode 100644
+index 00000000..e9343fb4
+--- /dev/null
++++ b/libs/video/tests/test_color_feedback_subrect.c
+@@ -0,0 +1,291 @@
++/* Own-target reads of a top-left region through the target's own pitch
++ * (PS3RECOMP_ENG_FEEDBACK_SUBRECT): the layout rule, the addressing it rests
++ * on, and the production binding with its default-off switch and copy
++ * lifetimes. Synthetic addresses only. */
++#define main engine_retention_main
++#include "test_rsx_draw_engine.c"
++#undef main
++#include "rsx_draw_engine.c"
++
++static unsigned checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++/* ---- the layout rule ----------------------------------------------------- */
++
++/* Target pixel holding texel (x, y) of a texture at the target's base with
++ * row pitch `pitch` and `bpp` bytes a texel: what the RSX addresses. */
++static void texel_to_pixel(u32 x, u32 y, u32 pitch, u32 bpp, u32* px, u32* py)
++{
++    const u64 byte = (u64)y * pitch + (u64)x * bpp;
++    *px = (u32)(byte % pitch) / bpp;
++    *py = (u32)(byte / pitch);
++}
++
++/* The texel a normalised u samples (nearest) over `extent` texels. */
++static u32 nearest(float u, u32 extent)
++{
++    float t = u * (float)extent;
++    if (t < 0.0f) t = 0.0f;
++    u32 i = (u32)t;
++    return i >= extent ? extent - 1u : i;
++}
++
++static void layout_rule(void)
++{
++    /* The captured case: FP16 2560x720, read as 2556x719 with the same pitch. */
++    eng_surface s = { .w = 2560, .h = 720, .fmt = RSX_BE_FMT_R16G16B16A16F, .pitch = 2560 * 8 };
++    rsx_dsp_surface sf = { .color_format = 11, .raster_type = 1 };
++    rsx_dsp_texture t = { .format = 0x9A | 0x20, .dimension = 2, .width = 2556, .height = 719,
++                          .mipmaps = 1, .pitch = 2560 * 8, .depth = 1 };
++    u32 wh[2] = {0, 0};
++    T(!eng_color_feedback_compatible(&s, &t, &sf), "full-copy rule still rejects the crop");
++    T(eng_color_feedback_subrect(&s, &t, &sf, wh) && wh[0] == 2556 && wh[1] == 719,
++      "2556x719 at the base of 2560x720 with equal pitch is a top-left crop");
++
++    /* Addressing: every texel of the crop is the target pixel with the same
++     * coordinates, including the last column and row. */
++    u32 px, py;
++    texel_to_pixel(0, 0, t.pitch, 8, &px, &py);
++    T(px == 0 && py == 0, "texel (0,0) is pixel (0,0)");
++    texel_to_pixel(2555, 0, t.pitch, 8, &px, &py);
++    T(px == 2555 && py == 0, "last texel of row 0 is pixel 2555, not wrapped");
++    texel_to_pixel(17, 1, t.pitch, 8, &px, &py);
++    T(px == 17 && py == 1, "row 1 starts one target pitch later");
++    texel_to_pixel(2555, 718, t.pitch, 8, &px, &py);
++    T(px == 2555 && py == 718, "edge texel (2555,718) is pixel (2555,718)");
++
++    /* Normalised coordinates span the TEXTURE's size: sampling the whole
++     * target instead would stretch the image by 2560/2556 and 720/719. */
++    const float u_last = (2555.0f + 0.5f) / 2556.0f, v_last = (718.0f + 0.5f) / 719.0f;
++    T(nearest(u_last, 2556) == 2555 && nearest(u_last, 2560) == 2559,
++      "u at the crop's last texel centre: crop texel 2555 vs whole-target texel 2559");
++    T(nearest(v_last, 719) == 718 && nearest(v_last, 720) == 719,
++      "v at the crop's last row: crop row 718 vs whole-target row 719");
++    /* Clamp to edge past u = 1 stays on column 2555; the target's columns
++     * 2556-2559 are never sampled. Unnormalised texels need no scaling. */
++    T(nearest(1.25f, 2556) == 2555, "clamping stops at the crop's last column");
++
++    /* Still rejected. */
++    rsx_dsp_texture r = t;
++    r.pitch = 2556 * 8;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "different pitch is another layout");
++    r = t; r.pitch = 0;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "zero pitch means packed crop rows: rejected");
++    r = t; r.width = 2564;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "wider than the target: rejected");
++    r = t; r.height = 721;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "taller than the target: rejected");
++    r = t; r.format = 0x85 | 0x20;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "RGBA8 view of an FP16 target: rejected");
++    r = t; r.format = 0x9A;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "swizzled (no linear bit): rejected");
++    r = t; r.mipmaps = 2;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh), "mipmapped: rejected");
++    r = t; r.width = 2560; r.height = 720;
++    T(!eng_color_feedback_subrect(&s, &r, &sf, wh) && eng_color_feedback_compatible(&s, &r, &sf),
++      "a full-size read stays with the full-copy rule");
++    eng_surface s8 = { .w = 256, .h = 256, .fmt = RSX_BE_FMT_R8G8B8A8, .pitch = 1024 };
++    rsx_dsp_surface sf8 = { .color_format = 8, .raster_type = 1 };
++    rsx_dsp_texture t8 = { .format = 0x85 | 0x20, .dimension = 2, .width = 128, .height = 200,
++                           .mipmaps = 1, .pitch = 1024, .depth = 1 };
++    T(eng_color_feedback_subrect(&s8, &t8, &sf8, wh) && wh[0] == 128 && wh[1] == 200,
++      "RGBA8 crop accepted");
++    sf8.raster_type = 2;
++    T(!eng_color_feedback_subrect(&s8, &t8, &sf8, wh), "swizzled target: rejected");
++}
++
++/* ---- the production binding --------------------------------------------- */
++
++static rsx_draw_backend be;
++static unsigned full_copies, rect_copies;
++static u32 last_rect[4], last_copy;
++static u32 snap_full(void* u, u32 src) { (void)u; (void)src; full_copies++; return last_copy = stub_handle(); }
++static u32 snap_rect(void* u, u32 src, u32 x, u32 y, u32 w, u32 h)
++{
++    (void)u; (void)src;
++    rect_copies++;
++    last_rect[0] = x; last_rect[1] = y; last_rect[2] = w; last_rect[3] = h;
++    return last_copy = stub_handle();
++}
++
++/* A 256x256 RGBA8 target at 0x40000, pitch 1024, sampled by unit 0 at its
++ * own base as a 128x200 crop with the target's pitch. */
++static void up(int subrect, int rect_hook)
++{
++    s_feedback_subrect = subrect;
++    engine_up();
++    be = g_stub_backend;
++    be.color_snapshot = snap_full;
++    be.color_snapshot_rect = rect_hook ? snap_rect : NULL;
++    rsx_draw_engine_set_backend(&be);
++    full_copies = rect_copies = 0;
++    memset(last_rect, 0, sizeof last_rect);
++    m(M_SURFACE_FORMAT, 0x148);
++    m(M_COLOR_A_PITCH, 1024);
++    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000);
++    m(M_TEX_UNIT + 0x18, (128u << 16) | 200u);
++    m(0x1840, 1024);
++}
++
++static void down(void)
++{
++    engine_down();
++    s_feedback_subrect = -1;
++}
++
++static void binding(void)
++{
++    /* Default: unchanged, the draw is dropped and nothing is copied. */
++    up(-1, 1);
++    unsetenv("PS3RECOMP_ENG_FEEDBACK_SUBRECT");
++    draw_triangle();
++    T(!stub.n_draw && !full_copies && !rect_copies, "default off: crop read still drops the draw");
++    down();
++
++    /* Opted in: one cropped copy of the top-left 128x200, bound, draw emitted. */
++    up(1, 1);
++    draw_triangle();
++    T(stub.n_draw == 1 && rect_copies == 1 && !full_copies, "opt-in: draw emitted with one cropped copy");
++    T(last_rect[0] == 0 && last_rect[1] == 0 && last_rect[2] == 128 && last_rect[3] == 200,
++      "copy region is the texture's own size at the target origin");
++    T(stub.bound_tex[0] == last_copy, "unit 0 samples the cropped copy");
++    u32 first = last_copy;
++    draw_triangle();
++    T(rect_copies == 2 && !stub.alive[first] && stub.alive[last_copy],
++      "next draw takes a fresh crop and retires the previous one");
++    u32 kept = last_copy;
++    down();
++    T(!stub.alive[kept], "shutdown releases the last crop");
++
++    /* The switch alone is not enough: no region copy in the backend. */
++    up(1, 0);
++    draw_triangle();
++    T(!stub.n_draw && !rect_copies && !full_copies, "no color_snapshot_rect: still rejected");
++    down();
++
++    /* Opted in, but another layout: different pitch. */
++    up(1, 1);
++    m(0x1840, 512);
++    draw_triangle();
++    T(!stub.n_draw && !rect_copies, "opt-in does not accept a different pitch");
++    down();
++
++    /* Two units reading the same crop share one copy in a draw. */
++    up(1, 1);
++    u32 targets[4];
++    u32 nt = eng_current_target_set(targets);
++    for (u32 a = 0; a < 0x20; a += 4) m(M_TEX_UNIT + 0x20 + a, rsx_dsp_reg(&g.rsx, M_TEX_UNIT + a));
++    m(0x1844, 1024);
++    u32 tx[16] = {0};
++    rsx_be_sampler_desc ss[16];
++    memset(ss, 0, sizeof ss);
++    T(sink_bind_textures(targets, nt, ENG_INVALID, 3, tx, ss) == 3 && rect_copies == 1 && tx[0] == tx[1],
++      "two units, one crop: one copy");
++    /* A different crop of the same target in the same draw is refused. */
++    m(M_TEX_UNIT + 0x20 + 0x18, (64u << 16) | 64u);
++    memset(tx, 0, sizeof tx);
++    rect_copies = 0;
++    T(sink_bind_textures(targets, nt, ENG_INVALID, 3, tx, ss) == ENG_INVALID && rect_copies == 1,
++      "two different crops in one draw: rejected, first copy not released while bound");
++    /* A full read and a crop in one draw use separate copies. */
++    m(M_TEX_UNIT + 0x20 + 0x18, (256u << 16) | 256u);
++    memset(tx, 0, sizeof tx);
++    rect_copies = full_copies = 0;
++    T(sink_bind_textures(targets, nt, ENG_INVALID, 3, tx, ss) == 3 && rect_copies == 1 &&
++      full_copies == 1 && tx[0] != tx[1], "full read and crop in one draw keep separate copies");
++    down();
++
++    /* Resizing the target releases its crop. */
++    up(1, 1);
++    draw_triangle();
++    first = last_copy;
++    m(M_SURFACE_CLIP_H, 128u << 16);
++    m(M_COLOR_A_PITCH, 512);
++    m(M_TEX_UNIT + 0x18, (64u << 16) | 64u);
++    m(0x1840, 512);
++    draw_triangle();
++    T(!stub.alive[first] && stub.n_draw == 2, "re-created target releases its old crop");
++    down();
++
++    /* A texture that starts inside the target (one row down) is not an
++     * own-target read at all: it is resolved from memory as before. */
++    up(1, 1);
++    m(M_TEX_UNIT + 0x00, 0x40000 + 1024);
++    draw_triangle();
++    T(!rect_copies && !full_copies && stub.n_texture_create == 1 && stub.n_draw == 1,
++      "interior offset: guest upload as before, no crop");
++    down();
++}
++
++/* ---- another pass's surface read as a top-left crop ---------------------- */
++
++/* Draw once into A (0x40000, 256x256 RGBA8, pitch 1024) with sampling off,
++ * then make B (0x50000) the target and point unit 0 at A as w x h with
++ * `pitch`. */
++static void other_up(int on, u32 w, u32 h, u32 pitch)
++{
++    up(-1, 1);
++    s_sample_subrect = on;
++    m(M_TEX_UNIT + 0x0C, 0);               /* A drawn without sampling */
++    draw_triangle();
++    m(M_COLOR_A_OFFSET, 0x50000);
++    m(M_TEX_UNIT + 0x0C, 0x80000000u);
++    m(M_TEX_UNIT + 0x18, (w << 16) | h);
++    m(0x1840, pitch);
++    rect_copies = full_copies = 0;
++}
++
++static void other_surface(void)
++{
++    /* Off: the whole surface, as before. */
++    other_up(-1, 128, 200, 1024);
++    unsetenv("PS3RECOMP_ENG_SAMPLE_SUBRECT");
++    u32 targets[4];
++    u32 nt = eng_current_target_set(targets);
++    const u32 a_handle = g.surfaces[0].handle;
++    draw_triangle();
++    T(!rect_copies && stub.bound_tex[0] == a_handle && stub.n_draw == 2,
++      "sample subrect off by default: whole surface bound");
++    s_sample_subrect = -1; down();
++
++    /* On: a 128x200 crop of A at its origin, bound and reused. */
++    other_up(1, 128, 200, 1024);
++    draw_triangle();
++    T(rect_copies == 1 && last_rect[0] == 0 && last_rect[1] == 0 &&
++      last_rect[2] == 128 && last_rect[3] == 200 && stub.bound_tex[0] == last_copy,
++      "other surface read as a crop samples a cropped copy");
++    const u32 first = last_copy;
++    draw_triangle();
++    T(rect_copies == 1 && stub.bound_tex[0] == first, "unchanged surface reuses its crop");
++    /* A drawn again: the next read takes a new crop and releases the old. */
++    m(M_COLOR_A_OFFSET, 0x40000); m(M_TEX_UNIT + 0x0C, 0); draw_triangle();
++    m(M_COLOR_A_OFFSET, 0x50000); m(M_TEX_UNIT + 0x0C, 0x80000000u); draw_triangle();
++    T(rect_copies == 2 && !stub.alive[first] && stub.bound_tex[0] == last_copy,
++      "a newer surface version replaces the crop");
++    const u32 kept = last_copy;
++    s_sample_subrect = -1; down();
++    T(!stub.alive[kept], "shutdown releases the sample crop");
++
++    /* On, but a whole read, or another pitch: no crop. */
++    other_up(1, 256, 256, 1024);
++    nt = eng_current_target_set(targets); (void)nt;
++    draw_triangle();
++    T(!rect_copies && stub.bound_tex[0] == g.surfaces[0].handle, "whole-size read binds the surface");
++    s_sample_subrect = -1; down();
++    other_up(1, 128, 200, 512);
++    draw_triangle();
++    T(!rect_copies, "a different pitch is another layout: no crop");
++    s_sample_subrect = -1; down();
++}
++
++int main(void)
++{
++    vm_base = calloc(1, GUEST_BYTES);
++    ppu_vm_size = GUEST_BYTES;
++    layout_rule();
++    binding();
++    other_surface();
++    free(vm_base);
++    printf("feedback subrect checks=%u failures=%u\n", checks, failures);
++    return failures ? 1 : 0;
++}

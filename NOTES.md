@@ -843,3 +843,32 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   feedback test passes 50/50. `port/main.cpp` sets `PS3RECOMP_FP_HR_ALIAS=1` unless the variable is set. A
   defaults-only capture without the variable (`runs/race-chain-defaults-hy5yomYg`) shows 130 programs aliased,
   velocity sane on 100 % of written pixels, display mean (0.41, 0.38, 0.29) and no resync.
+- **Right-edge dark strip FIXED (opt-in), loop 2026-11-29.**
+  - Cause: the title renders the race into 1265×711 of its 1280×720 targets (scene draws: viewport scale
+    632.5/−355.5, scissor 2530×711 on the 2×1 AA surface). In `runs/race-chain-defaults-hy5yomYg` the last 30
+    columns of `0x00750000` are identical before and after the scene pass, i.e. never rendered. The post passes
+    read the targets through smaller textures (2532×712, 1266×712, same base and pitch). The engine bound the
+    whole surface, so normalised coordinates spanned 1280 and the composite pulled the stale columns in.
+  - **Opt-in `PS3RECOMP_ENG_SAMPLE_SUBRECT=1`** (`rsx_draw_engine.c` `eng_sample_subrect`): a read of another
+    pass's colour surface that names its top-left region (same base and non-zero pitch, same texel layout,
+    linear 2D, one level, smaller than the surface) samples a cropped copy (`color_snapshot_rect`). The copy is
+    cached per surface version, invalidated by draws, clears and guest writes, and never released while another
+    unit of the same draw uses it. Tests in `test_color_feedback_subrect.c` (now 39 checks: off by default, crop
+    region, reuse, replacement, release, whole-size and pitch rejections; a mutation is caught). All other suites
+    pass, with and without the switch.
+  - **Result, `runs/race-chain-edge-7vjjqNIp`:** the composite's last 40 columns are flat (68–70, previously a step
+    from ~78 to ~60 at x ≈ 1250); there is no visible strip, brightness is unchanged and there was no resync. The
+    agent checked this visually; it is not yet confirmed on a host screen.
+  - Proposal (user decides): export it as patch 0017 and enable it by default in the runner, as with 0015/0016.
+- **Patch 0017 exported, runner default on, confirmed by the user on screen (2026-11-29).**
+  - `patches/ps3recomp-0017-cropped-render-target-reads.patch` contains:
+    - the backend hook `color_snapshot_rect` (Vulkan `vk_eng_color_copy`);
+    - `PS3RECOMP_ENG_SAMPLE_SUBRECT` for reads of other surfaces, default on in `port/main.cpp`;
+    - the earlier own-target variant `PS3RECOMP_ENG_FEEDBACK_SUBRECT` (still off);
+    - `test_color_feedback_subrect.c` (39 checks).
+  - It applies cleanly on HEAD + 0013–0016; the draw-engine suite passes with and without the switch, and the Vulkan
+    backend compiles.
+  - Defaults-only capture `runs/race-chain-defaults17-JQ1P3w1R`: the right edge is a smooth gradient and there was
+    no resync.
+  - The user confirmed on screen that the race looks good. Remaining: some surfaces still show placeholder
+    textures.

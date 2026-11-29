@@ -470,6 +470,19 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_FP_HR_ALIAS", "1", 0);
 #endif
     }
+    /* It renders the race into 1265x711 of its 1280x720 targets, and its post
+     * passes read them through matching smaller textures (1266x712). Bound as
+     * the whole surface, those reads stretched over 1280 and pulled the
+     * never-rendered right-hand columns in as a dark strip. Sample a cropped
+     * copy instead (ps3recomp patch 0017). Off with
+     * PS3RECOMP_ENG_SAMPLE_SUBRECT=0. */
+    if (!getenv("PS3RECOMP_ENG_SAMPLE_SUBRECT")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_ENG_SAMPLE_SUBRECT", "1");
+#else
+        setenv("PS3RECOMP_ENG_SAMPLE_SUBRECT", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);
