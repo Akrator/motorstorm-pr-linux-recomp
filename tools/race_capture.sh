@@ -11,7 +11,11 @@ label=${1:-baseline}; shift || true
 if pgrep -x MyGameRecomp >/dev/null; then echo "a MyGameRecomp process is already running" >&2; exit 2; fi
 out=$(mktemp -d "$PWD/runs/race-chain-$label-XXXXXXXX")
 mkdir -p "$out/shaders"; : > "$out/pad.txt"
+# Silent: SDL's dummy audio driver still consumes the stream in real time, so
+# the title's audio pacing is unchanged (unlike PS3_NO_AUDIO, which sends it
+# down its no-audio path). Pass SDL_AUDIODRIVER=<driver> to hear it.
 env "PS3_DEV_FLASH=$HOME/.config/rpcs3/dev_flash" "PS3_VFS_ROOT=$PWD/disc" \
+    SDL_AUDIODRIVER=dummy \
     PS3RECOMP_VK_GUEST_PROGRAMS=1 \
     "PS3RECOMP_VK_DUMP=$out/live.ppm" PS3RECOMP_VK_DUMP_EVERY=30 \
     "PAD_FILE=$out/pad.txt" \
