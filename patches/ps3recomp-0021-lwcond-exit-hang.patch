@@ -1,0 +1,61 @@
+diff --git a/runtime/ppu/lwcond_wake.h b/runtime/ppu/lwcond_wake.h
+index 37bf7bc2..2e1280cb 100644
+--- a/runtime/ppu/lwcond_wake.h
++++ b/runtime/ppu/lwcond_wake.h
+@@ -32,9 +32,13 @@ struct Bucket {
+     uint64_t gen = 0;
+ };
+ 
++/* Allocated once and never destroyed: guest threads still wait in
++ * sys_lwcond_wait when the process exits, and destroying a condition variable
++ * with waiters blocks in glibc's pthread_cond_destroy -- a static array's
++ * destructor did exactly that and the game hung on quit instead of exiting. */
+ inline Bucket& bucket(uint32_t addr)
+ {
+-    static Bucket b[BUCKETS];
++    static Bucket* const b = new Bucket[BUCKETS];
+     return b[(addr * 2654435761u) >> 22 & (BUCKETS - 1)];
+ }
+ 
+diff --git a/runtime/ppu/tests/test_lwcond_wake.cpp b/runtime/ppu/tests/test_lwcond_wake.cpp
+index 013df29e..10c451dc 100644
+--- a/runtime/ppu/tests/test_lwcond_wake.cpp
++++ b/runtime/ppu/tests/test_lwcond_wake.cpp
+@@ -6,6 +6,10 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <thread>
++#include <csignal>
++#include <cstdlib>
++#include <sys/wait.h>
++#include <unistd.h>
+ 
+ static int checks, failures;
+ #define T(c, msg) do { checks++; if (!(c)) { failures++; std::fprintf(stderr, "FAIL %s\n", msg); } } while (0)
+@@ -61,6 +65,26 @@ int main()
+         s.join();
+         T(!woke, "a signal on another bucket does not wake this one");
+     }
++    /* The process exits while a thread still waits in a loop (as guest
++     * threads do at quit): exit must not block on the condition variable. */
++    {
++        const pid_t pid = fork();
++        if (pid == 0) {
++            for (int k = 0; k < 16; k++)   /* many waiters re-entering, as the game's threads do */
++                std::thread([] { for (;;) lwcond_wake::wait(0x00C6AA78u, lwcond_wake::snapshot(0x00C6AA78u), 1000); }).detach();
++            std::this_thread::sleep_for(20ms);
++            std::exit(0);              /* runs static destructors */
++        }
++        int status = -1;
++        bool exited = false;
++        for (int i = 0; i < 200 && !exited; i++) {   /* up to 2 s */
++            if (waitpid(pid, &status, WNOHANG) == pid) exited = true;
++            else std::this_thread::sleep_for(10ms);
++        }
++        if (!exited) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
++        T(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
++          "exit while a thread waits does not hang");
++    }
+     std::printf("lwcond wake checks=%d failures=%d\n", checks, failures);
+     return failures ? 1 : 0;
+ }

@@ -973,3 +973,42 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - The runner enables it by default (`port/main.cpp`).
 - Defaults-only check `runs/race-chain-defaults20-*`: race loading **9 s** without setting the variable (the runner's
   default is active), normal picture, no resync.
+- **Higher resolutions, loop iteration 1 (2026-11-29): opt-in `PS3RECOMP_RES_SCALE=<1..4>` works at 2×.**
+  - Design: the engine and guest memory stay at guest size; `rsx_draw_engine_res_scale()` is the single source.
+  - Vulkan backend:
+    - colour and depth targets are allocated at S× (initial seed upscaled);
+    - viewport, scissor, `color_snapshot_rect` and `depth_snapshot` are multiplied by S;
+    - colour readbacks box-average each S×S block back to guest size (RGBA8, FP16, FP32), so the CPU write-back
+      (0015) and captures stay right; depth readbacks take one sample per block;
+    - `color_target_write` upscales.
+  - Shaders that read WPOS get `input.position.xy *= 1/S` at the top of main (`rsx_fp_apply_wpos_scale`), applied
+    after the AA-grid step so the scale line runs first.
+  - Tests:
+    - `test_fp_wpos_scale.c`: 7 checks.
+    - New GPU test `test_vulkan_res_scale.c`: 8 checks (an 8×8 image for 4×4, the guest viewport's left half, exact
+      write round-trip, 2×2 averaging, scaled crop and depth).
+    - All other suites pass.
+    - Known: `test_rsx_draw_engine` has one check that assumes scale 1 (WPOS program text unchanged) and fails by
+      design when run with `PS3RECOMP_RES_SCALE=2`.
+  - Capture `runs/race-chain-res2-puKMOf9e`: loading 10 s, no resync, normal brightness. The headless output is
+    720p, so the 2560×1440 render is downsampled (SSAA): geometry, post-processing and HUD line up, edges are
+    smooth, and the sand is finer.
+  - Not yet seen on screen; only a window larger than 720p shows the full resolution. Point sprites and line widths
+    are not scaled yet.
+  - Follow-up noticed: gcc `-Wformat-truncation` on the decompiler's 640-byte rhs buffer with 320-byte operands
+    (since 0016); real operands are far shorter, but enlarge rhs/line buffers to remove the latent truncation.
+- **Quit hang caused by patch 0020, fixed (2026-11-29).** User: closing the game window (while racing) "crashes".
+  - Reproduced with a windowed run ended by SIGTERM (same `ps3_host_quit` path as a window close), at scale 1 and 2:
+    "[quit] … -> exit 0" was printed, but the process kept running until SIGKILL (exit status 137).
+  - gdb stack sampling of the hung process: the quitting thread sat in `exit` → static destructor →
+    `std::condition_variable::~condition_variable` → `pthread_cond_destroy`. That is the static `Bucket` array in
+    `lwcond_wake.h`: glibc waits for waiters that never stop, because the guest threads loop in `sys_lwcond_wait`.
+  - Fix: the buckets are allocated once (`new`) and never destroyed.
+  - Regression test: a child process exits while 16 threads loop in waits. The old code hangs 3/3, the fix exits 3/3;
+    the test now has 6 checks.
+  - Verified windowed: the game exits 3 s after the close, with status 0.
+  - Patch 0020 on `main` contains the bug; the fix is to go out as patch 0021.
+- **Resolution scale fix:** the present path still went through a 1280×720 offscreen image (`s_vk.color`), so the
+  extra resolution was discarded before the window. `s_vk.width/height` are now the scaled offscreen size, while
+  `guest_w/guest_h` stay for the window's first size and the engine's canvas (GPU test 9 checks). The user also
+  reports **artefacts at 2× and 3×: lines/seams, shifted effects, flicker/noise** (not yet investigated).
