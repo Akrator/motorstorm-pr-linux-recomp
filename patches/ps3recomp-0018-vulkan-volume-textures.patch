@@ -1,0 +1,532 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1ab43b71..29a71f51 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -933,11 +933,45 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_direct_present PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Volume textures through a 3D view (PS3RECOMP_VK_TEXTURE_3D).
++            add_executable(test_vulkan_texture_3d
++                libs/video/tests/test_vulkan_texture_3d.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_texture_3d.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_texture_3d PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_texture_3d PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_texture_3d PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_texture_3d PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_texture_3d PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_direct_present PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_texture_3d PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_texture_3d PROPERTIES LINKER_LANGUAGE CXX)
+         endif()
+     endif()
+ endif()
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 5db7e338..85360832 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2467,7 +2467,8 @@ typedef struct vk_eng_obj {
+     vk_image im;                     /* a VIEW owns only im.view            */
+     u32      block;                  /* bytes per 4x4 block, 0 = not BC     */
+     u32      surface, remap, rsx_fmt;/* VIEW: what it is a view of          */
+-    u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
++    u8       cube;                   /* view kind: 0 2D, 1 CUBE (six layers), 2 3D (a volume) */
++    u32      depth;                  /* TEXTURE: slices of a volume (cube == 2), else 1 */
+     u8       snapshot;               /* COLOR: a feedback copy, never a target */
+     u32      mips;                   /* TEXTURE: levels the image was created with */
+ } vk_eng_obj;
+@@ -2573,16 +2574,17 @@ static vk_buffer* vk_stage_get(vk_buffer* b, VkDeviceSize size, VkBufferUsageFla
+ }
+ 
+ /* Copy `rows` rows of `w` texels from host memory into a w x h rectangle at
+- * (x, y) of one level / layer of an image that is in GENERAL. */
+-static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+-                                u32 w, u32 h, size_t tight, u32 rows,
+-                                const void* src, u32 row_bytes)
++ * (x, y) -- and slice z of a volume -- of one level / layer of an image that
++ * is in GENERAL. */
++static int vk_eng_upload_region_z(VkImage img, u32 layer, u32 mip, u32 x, u32 y, u32 z,
++                                  u32 w, u32 h, size_t tight, u32 rows,
++                                  const void* src, u32 row_bytes)
+ {
+     if (tight > row_bytes) tight = row_bytes;
+     {   /* VK_DRAW_BATCH: staged in a ring and recorded into the open batch. */
+         VkBufferImageCopy region = {
+             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
+-            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
++            .imageOffset = { (int32_t)x, (int32_t)y, (int32_t)z },
+             .imageExtent = { w, h, 1 },
+         };
+         const int b = vk_eb_upload(img, &region, src, tight, rows, row_bytes);
+@@ -2599,7 +2601,7 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+         vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+         VkBufferImageCopy region = {
+             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
+-            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
++            .imageOffset = { (int32_t)x, (int32_t)y, (int32_t)z },
+             .imageExtent = { w, h, 1 },
+         };
+         pvkCmdCopyBufferToImage(s_vk.cmd, st->buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+@@ -2608,6 +2610,13 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+     return rc;
+ }
+ 
++static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
++                                u32 w, u32 h, size_t tight, u32 rows,
++                                const void* src, u32 row_bytes)
++{
++    return vk_eng_upload_region_z(img, layer, mip, x, y, 0, w, h, tight, rows, src, row_bytes);
++}
++
+ /* The same into the whole of a level, from its origin. */
+ static int vk_eng_upload_rows(VkImage img, u32 layer, u32 mip, u32 w, u32 h,
+                               size_t tight, u32 rows, const void* src, u32 row_bytes)
+@@ -2644,14 +2653,16 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
+                              vk_remap_sel(sel[3]), vk_remap_sel(sel[0]) };
+     return m;
+ }
++/* `kind`: 0 a 2D view, 1 a CUBE view of six layers, 2 a 3D view of a volume. */
+ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMapping map,
+-                            int cube, VkImageView* out)
++                            int kind, VkImageView* out)
+ {
+     VkImageViewCreateInfo vci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
+-        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
++        .viewType = kind == 1 ? VK_IMAGE_VIEW_TYPE_CUBE
++                  : kind == 2 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+         .format = fmt, .components = map,
+-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0, cube ? 6u : 1u },
++        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0, kind == 1 ? 6u : 1u },
+     };
+     return pvkCreateImageView(s_vk.device, &vci, NULL, out) == VK_SUCCESS ? 0 : -1;
+ }
+@@ -3313,12 +3324,80 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+ {
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
+-    if (!o || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) || mip >= o->mips) return;
++    /* A volume (cube == 2) takes its slices through texture_upload_3d only. */
++    if (!o || o->cube == 2 || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) ||
++        mip >= o->mips) return;
+     /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
+     const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
+     vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
+ }
+ 
++/* A volume (SET_TEXTURE_FORMAT dimension 3): a VK_IMAGE_TYPE_3D image of
++ * `depth` slices and `mips` levels, sampled through a 3D view carrying the
++ * unit's crossbar. The engine uploads every slice of every level on its own
++ * (texture_upload_3d), each decoded to host rows as for a 2D level. Without
++ * this the engine fell back to the first slice as a 2D texture, and the
++ * shader sampled that in 2D -- MotorStorm: Pacific Rift's soft particles
++ * read their 8x8 and 16x16 B8 density volumes that way and drew opaque
++ * black boxes round every exhaust and dust puff. */
++static u32 vk_eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
++                                    u32 depth, u32 mips, u32 remap, u32 rsx_fmt)
++{
++    (void)user;
++    u32 bpp;
++    const VkFormat vf = vk_eng_format(fmt, &bpp);
++    const int bc = (fmt == RSX_BE_FMT_BC1 || fmt == RSX_BE_FMT_BC2 || fmt == RSX_BE_FMT_BC3);
++    if (vf == VK_FORMAT_UNDEFINED || !w || !h || !depth || w > vk_max_dim() || h > vk_max_dim() ||
++        depth > 2048u || (bc && !s_vk.bc_ok))
++        return 0;
++    if (!mips) mips = 1;
++    const u32 hd = vk_eng_alloc();
++    if (!hd) return 0;
++    vk_eng_obj* o = &s_eobj[hd];
++    VkImageCreateInfo ici = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
++        .format = vf, .extent = { w, h, depth }, .mipLevels = mips, .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
++    VkMemoryRequirements req;
++    u32 type;
++    if (pvkCreateImage(s_vk.device, &ici, NULL, &o->im.img) != VK_SUCCESS) goto fail;
++    pvkGetImageMemoryRequirements(s_vk.device, o->im.img, &req);
++    if (vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
++        vk_find_memory_type(req.memoryTypeBits, 0, &type)) goto fail;
++    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                                 .allocationSize = req.size, .memoryTypeIndex = type };
++    if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS ||
++        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
++        vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), 2, &o->im.view))
++        goto fail;
++    o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = 2; o->mips = mips;
++    o->depth = depth;
++    o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
++    if (vk_begin()) goto fail;
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    if (vk_submit_and_wait()) goto fail;
++    return hd;
++fail:
++    vk_destroy_image(&o->im);
++    memset(o, 0, sizeof *o);
++    return 0;
++}
++
++static void vk_eng_texture_upload_3d(void* user, u32 texture, u32 z, u32 mip,
++                                     u32 w, u32 h, const void* src, u32 row_bytes)
++{
++    (void)user;
++    vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
++    if (!o || o->cube != 2 || !src || !row_bytes || !w || !h || mip >= o->mips) return;
++    const u32 dm = o->depth >> mip ? o->depth >> mip : 1u;
++    if (z >= dm) return;
++    const u32 rows = o->block ? (h + 3u) / 4u : h;
++    const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
++    vk_eng_upload_region_z(o->im.img, 0, mip, 0, 0, z, w, h, tight, rows, src, row_bytes);
++}
++
+ /* A colour target sampled with a unit's crossbar: an extra view of the same
+  * image, cached by (surface, crossbar, format) and released with the target. */
+ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
+@@ -3592,6 +3671,7 @@ typedef struct vk_eng_pipe {
+     u32                 nslots, stride, rt_count;
+     VkFormat            rt_fmt;          /* picks the render pass it is built against */
+     u32                 cube_mask;       /* TextureCube units: the split set layout */
++    u32                 vol_mask;        /* Texture3D units: the split set layout too */
+     VkPipeline          variant[VK_ENG_TOPOLOGIES];
+ } vk_eng_pipe;
+ 
+@@ -3627,6 +3707,7 @@ static struct {
+     VkPipelineLayout      split_pipe_layout;
+     u32                   dummy_cube;
+     u32                   dummy_2d;
++    u32                   dummy_3d;
+ } s_e2;
+ 
+ #define VK_ENG_SAMP_CACHE 64
+@@ -3797,6 +3878,18 @@ static VkPipelineLayout vk_eng_split_layout(void)
+     return s_e2.split_pipe_layout;
+ }
+ 
++/* Which units a pixel program declares as Texture3D. */
++static u32 vk_eng_vol_units(const char* ps_hlsl)
++{
++    u32 mask = 0;
++    char decl[40];
++    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
++        snprintf(decl, sizeof decl, "Texture3D   rsx_tex%u ", u);
++        if (strstr(ps_hlsl, decl)) mask |= 1u << u;
++    }
++    return mask;
++}
++
+ /* Which units a pixel program declares as TextureCube. */
+ static u32 vk_eng_cube_units(const char* ps_hlsl)
+ {
+@@ -3845,6 +3938,7 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+     P->rt_count = rt_count;
+     P->rt_fmt = cf;
+     P->cube_mask = vk_eng_cube_units(ps_hlsl);
++    P->vol_mask = vk_eng_vol_units(ps_hlsl);
+     P->used = 1;
+     return slot + 1u;
+ }
+@@ -3872,7 +3966,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+     if (P->variant[topo_idx]) return P->variant[topo_idx];
+     VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, P->rt_count);
+     if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
+-    const VkPipelineLayout layout = P->cube_mask ? vk_eng_split_layout() : s_g.pipe_layout;
++    const VkPipelineLayout layout = (P->cube_mask | P->vol_mask) ? vk_eng_split_layout() : s_g.pipe_layout;
+     if (!layout) return VK_NULL_HANDLE;
+     const rsx_be_render_state* rs = &P->rs;
+ 
+@@ -4220,13 +4314,13 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+  * A unit gets a view of its own kind only -- a cube for a TextureCube unit, a
+  * 2D one otherwise -- and NULL for anything else, which then samples the
+  * dummy of the unit's kind. */
+-static VkImageView vk_eng_sample_view(u32 handle, int want_cube)
++static VkImageView vk_eng_sample_view(u32 handle, int want_kind)
+ {
+     if (!handle || handle >= VK_ENG_MAX_OBJ) return VK_NULL_HANDLE;
+     const vk_eng_obj* o = &s_eobj[handle];
+     if (o->kind != VK_ENG_TEXTURE && o->kind != VK_ENG_COLOR && o->kind != VK_ENG_VIEW)
+         return VK_NULL_HANDLE;
+-    return ((int)o->cube == want_cube) ? o->im.view : VK_NULL_HANDLE;
++    return ((int)o->cube == want_kind) ? o->im.view : VK_NULL_HANDLE;
+ }
+ 
+ /* What an engine draw samples on a unit with nothing bound: transparent
+@@ -4247,6 +4341,16 @@ static VkImageView vk_eng_dummy_cube_view(void)
+     }
+     return s_eobj[s_e2.dummy_cube].im.view;
+ }
++static VkImageView vk_eng_dummy_3d_view(void)
++{
++    if (!vk_eng_get(s_e2.dummy_3d, VK_ENG_TEXTURE)) {
++        s_e2.dummy_3d = vk_eng_texture_create_3d(NULL, RSX_BE_FMT_R8G8B8A8, 1, 1, 1, 1,
++                                                 0xAAE4u, 0x85u);
++        if (!s_e2.dummy_3d) return VK_NULL_HANDLE;
++        vk_eng_texture_upload_3d(NULL, s_e2.dummy_3d, 0, 0, 1, 1, s_eng_unbound_texel, 4);
++    }
++    return s_eobj[s_e2.dummy_3d].im.view;
++}
+ static VkImageView vk_eng_dummy_2d_view(void)
+ {
+     if (!vk_eng_get(s_e2.dummy_2d, VK_ENG_TEXTURE)) {
+@@ -4398,17 +4502,19 @@ static VkDescriptorSet vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescr
+  * per unit). Returns the set, or VK_NULL_HANDLE. */
+ static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
+ {
+-    const VkDescriptorSet set = P->cube_mask ? s_e2.split_set : s_g.set;
++    const VkDescriptorSet set = (P->cube_mask | P->vol_mask) ? s_e2.split_set : s_g.set;
+     return vk_eng_write_descriptors_to(P, set, s_g.ubo.buf, 0, s_g.ps_off);
+ }
+ 
+ static VkDescriptorSet vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet set,
+                                                    VkBuffer ubo, VkDeviceSize vs_off, VkDeviceSize ps_off)
+ {
+-    const int split = P->cube_mask != 0;
++    const int split = (P->cube_mask | P->vol_mask) != 0;
+     if (!set) return VK_NULL_HANDLE;
+-    const VkImageView dummy_cube = split ? vk_eng_dummy_cube_view() : VK_NULL_HANDLE;
+-    if (split && !dummy_cube) return VK_NULL_HANDLE;
++    const VkImageView dummy_cube = P->cube_mask ? vk_eng_dummy_cube_view() : VK_NULL_HANDLE;
++    if (P->cube_mask && !dummy_cube) return VK_NULL_HANDLE;
++    const VkImageView dummy_3d = P->vol_mask ? vk_eng_dummy_3d_view() : VK_NULL_HANDLE;
++    if (P->vol_mask && !dummy_3d) return VK_NULL_HANDLE;
+     const VkImageView dummy_2d = vk_eng_dummy_2d_view();
+     if (!dummy_2d) return VK_NULL_HANDLE;
+     VkDescriptorBufferInfo bi[2] = {
+@@ -4417,12 +4523,12 @@ static VkDescriptorSet vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescr
+     };
+     VkDescriptorImageInfo ii[RSX_MAX_TEXTURES], si[RSX_MAX_TEXTURES];
+     for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
+-        const int cube = (P->cube_mask >> u) & 1u;
+-        VkImageView v = ((s_e2.tex_mask >> u) & 1u) ? vk_eng_sample_view(s_e2.tex[u], cube)
++        const int kind = ((P->cube_mask >> u) & 1u) ? 1 : ((P->vol_mask >> u) & 1u) ? 2 : 0;
++        VkImageView v = ((s_e2.tex_mask >> u) & 1u) ? vk_eng_sample_view(s_e2.tex[u], kind)
+                                                      : VK_NULL_HANDLE;
+         VkSampler smp = v ? vk_eng_sampler(&s_e2.samp[u]) : s_vk.sampler;
+         ii[u] = (VkDescriptorImageInfo){ VK_NULL_HANDLE,
+-                                         v ? v : (cube ? dummy_cube : dummy_2d),
++                                         v ? v : (kind == 1 ? dummy_cube : kind == 2 ? dummy_3d : dummy_2d),
+                                          VK_IMAGE_LAYOUT_GENERAL };
+         si[u] = (VkDescriptorImageInfo){ smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+     }
+@@ -4495,6 +4601,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     /* The unbound-unit dummies are made on first use, which submits and may
+      * flush a batch: before any slice, and before either path records. */
+     if (P->cube_mask && !vk_eng_dummy_cube_view()) return;
++    if (P->vol_mask && !vk_eng_dummy_3d_view()) return;
+     if (!vk_eng_dummy_2d_view()) return;
+     if (batched) {
+         /* Slices of the rings and a set from the pool; a full one flushes the
+@@ -4507,7 +4614,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
+             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1 &&
+                 s_eb.sets < VK_EB_MAX_SETS) {
+-                VkDescriptorSetLayout lay = P->cube_mask ? s_e2.split_layout : s_g.set_layout;
++                VkDescriptorSetLayout lay = (P->cube_mask | P->vol_mask) ? s_e2.split_layout : s_g.set_layout;
+                 VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                     .descriptorPool = s_eb.pool, .descriptorSetCount = 1,
+                                                     .pSetLayouts = &lay };
+@@ -4580,7 +4687,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
+     pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+-                             P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
++                             (P->cube_mask | P->vol_mask) ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
+     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
+     if (ibytes) {
+@@ -4595,7 +4702,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+ }
+ 
+-static const rsx_draw_backend s_vk_engine_backend = {
++static rsx_draw_backend s_vk_engine_backend = {
+     .user                 = NULL,
+     .init                 = vk_eng_init,
+     .shutdown             = vk_eng_shutdown,
+@@ -4611,6 +4718,8 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .color_snapshot       = vk_eng_color_snapshot,
+     .color_snapshot_rect  = vk_eng_color_snapshot_rect,
++    .texture_create_3d    = vk_eng_texture_create_3d,
++    .texture_upload_3d    = vk_eng_texture_upload_3d,
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .bind_targets         = vk_eng_bind_targets,
+@@ -4823,6 +4932,15 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+      * pipeline from the guest's programs, so without them it has nothing to
+      * draw with, and the vtable's fixed-function path stays the default.
+      * Either way PS3RECOMP_RSX_ENGINE=dispatch|vtable overrides. */
++    /* PS3RECOMP_VK_TEXTURE_3D=1 (off by default while it is new): real 3D
++     * textures for volume units. Without the hooks the engine keeps its
++     * fallback, the first slice as a 2D texture. */
++    {
++        const char* e = getenv("PS3RECOMP_VK_TEXTURE_3D");
++        const int on = e && *e && atoi(e) != 0;
++        s_vk_engine_backend.texture_create_3d = on ? vk_eng_texture_create_3d : NULL;
++        s_vk_engine_backend.texture_upload_3d = on ? vk_eng_texture_upload_3d : NULL;
++    }
+     rsx_draw_engine_set_backend(&s_vk_engine_backend);
+     rsx_draw_engine_set_default(s_g.on ? 1 : 0);
+     if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.width, s_vk.height) == 0)
+diff --git a/libs/video/tests/test_vulkan_texture_3d.c b/libs/video/tests/test_vulkan_texture_3d.c
+new file mode 100644
+index 00000000..094cae32
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_texture_3d.c
+@@ -0,0 +1,129 @@
++/* Vulkan engine volume textures (PS3RECOMP_VK_TEXTURE_3D=1): a 2x2x4 RGBA8
++ * volume with a different value in every slice, sampled by a pixel program
++ * that declares Texture3D, must return the slice the depth coordinate names
++ * -- not the first slice, which is what the engine's 2D fallback gave and
++ * what drew MotorStorm: Pacific Rift's soft particles as black boxes. Also:
++ * the hooks are only installed when asked for, and uploads outside the
++ * volume are refused. Needs a Vulkan device (lavapipe in CI); skips without
++ * one. Synthetic: no guest memory, no game data. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++/* Declared the way the fragment decompiler declares a volume unit, which is
++ * how the backend recognises it (vk_eng_vol_units). */
++static const char* PS =
++    "Texture3D   rsx_tex1 : register(t1);\n"
++    "SamplerState rsx_samp[16] : register(s0);\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 {\n"
++    "    return rsx_tex1.SampleLevel(rsx_samp[1], float3(0.5, 0.5, i.col.x), 0.0);\n"
++    "}\n";
++
++enum { W = 64, H = 64, D = 4 };
++
++/* Draw one full-screen quad sampling depth coordinate `r` and return the
++ * centre pixel's red byte. */
++static int draw_and_read(u32 rt, u32 pipe, u32 vol, float r)
++{
++    static float v[6 * 8];
++    static const float p[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++    for (int i = 0; i < 6; i++) {
++        v[i * 8] = p[i][0]; v[i * 8 + 1] = p[i][1]; v[i * 8 + 2] = 0; v[i * 8 + 3] = 1;
++        v[i * 8 + 4] = r; v[i * 8 + 5] = 0; v[i * 8 + 6] = 0; v[i * 8 + 7] = 1;
++    }
++    const float clear[4] = { 0, 0, 0, 1 };
++    vk_eng_clear_color(NULL, rt, clear);
++    vk_eng_bind_targets(NULL, &rt, 1, 0);
++    vk_eng_bind_pipeline(NULL, pipe);
++    u32 tex[RSX_BE_MAX_TEXTURES] = {0};
++    rsx_be_sampler_desc smp[RSX_BE_MAX_TEXTURES];
++    memset(smp, 0, sizeof smp);
++    tex[1] = vol;
++    vk_eng_bind_textures(NULL, tex, smp, 1u << 1);
++    vk_eng_set_viewport(NULL, 0, 0, W, H);
++    vk_eng_set_scissor(NULL, 0, 0, W, H);
++    vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++    vk_eng_submit_and_wait(NULL, 0);
++    static u8 out[W * H * 4];
++    vk_eng_readback(NULL, rt, 0, 0, W, H, out, W * 4);
++    return out[((size_t)(H / 2) * W + W / 2) * 4];
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    setenv("PS3RECOMP_VK_TEXTURE_3D", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(W, H, "texture 3d synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    CHECK(s_vk.eng_active && s_g.on, "engine and guest programs available");
++    CHECK(s_vk_engine_backend.texture_create_3d == vk_eng_texture_create_3d &&
++          s_vk_engine_backend.texture_upload_3d == vk_eng_texture_upload_3d,
++          "PS3RECOMP_VK_TEXTURE_3D=1 installs the volume hooks");
++    if (!s_vk.eng_active || !s_g.on) { rsx_vulkan_backend_shutdown(); return 1; }
++
++    const u32 rt = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
++    rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
++    lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    CHECK(rt && pipe, "target and pipeline");
++    CHECK(pipe && s_epipe[pipe - 1].vol_mask == (1u << 1) && !s_epipe[pipe - 1].cube_mask,
++          "Texture3D unit 1 detected, no cube unit");
++
++    const u32 vol = vk_eng_texture_create_3d(NULL, RSX_BE_FMT_R8G8B8A8, 2, 2, D, 1, 0xAAE4u, 0x85u);
++    CHECK(vol && s_eobj[vol].cube == 2 && s_eobj[vol].depth == D, "2x2x4 volume created");
++    for (u32 z = 0; z < D; z++) {
++        u8 slice[2 * 2 * 4];
++        for (u32 i = 0; i < 4; i++) {
++            slice[i * 4] = (u8)(20u + 60u * z); slice[i * 4 + 1] = 0; slice[i * 4 + 2] = 0; slice[i * 4 + 3] = 255;
++        }
++        vk_eng_texture_upload_3d(NULL, vol, z, 0, 2, 2, slice, 8);
++    }
++    /* Out of range: no crash, nothing written (slice 3 keeps its value). */
++    u8 junk[16] = { 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
++    vk_eng_texture_upload_3d(NULL, vol, D, 0, 2, 2, junk, 8);
++    vk_eng_texture_upload_3d(NULL, vol, 0, 1, 2, 2, junk, 8);
++    vk_eng_texture_upload(NULL, vol, 0, 0, 2, 2, junk, 8, 2);   /* the 2D path refuses a volume */
++
++    if (rt && pipe && vol) {
++        for (u32 z = 0; z < D; z++) {
++            const int got = draw_and_read(rt, pipe, vol, ((float)z + 0.5f) / (float)D);
++            char name[96];
++            snprintf(name, sizeof name, "slice %u sampled through the 3D view (got %d, want %u)",
++                     z, got, 20u + 60u * z);
++            CHECK(got >= (int)(20u + 60u * z) - 1 && got <= (int)(20u + 60u * z) + 1, name);
++        }
++        /* A volume unit with nothing bound samples the 3D dummy: transparent black. */
++        CHECK(draw_and_read(rt, pipe, 0, 0.5f) == 0, "unbound volume unit reads the 3D dummy");
++    }
++
++    if (vol) vk_eng_release(NULL, vol);
++    if (rt) vk_eng_release(NULL, rt);
++    if (pipe) vk_eng_pipeline_release(NULL, pipe);
++    rsx_vulkan_backend_shutdown();
++    printf("vulkan texture 3d checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

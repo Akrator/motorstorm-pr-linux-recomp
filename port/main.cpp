@@ -483,6 +483,17 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_ENG_SAMPLE_SUBRECT", "1", 0);
 #endif
     }
+    /* Its soft particles (exhaust, dust, smoke) take their shape from small 3D
+     * density textures. Without real volume textures they were sampled as a
+     * flat first slice and drew as black boxes (ps3recomp patch 0018). Off
+     * with PS3RECOMP_VK_TEXTURE_3D=0. */
+    if (!getenv("PS3RECOMP_VK_TEXTURE_3D")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_VK_TEXTURE_3D", "1");
+#else
+        setenv("PS3RECOMP_VK_TEXTURE_3D", "1", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

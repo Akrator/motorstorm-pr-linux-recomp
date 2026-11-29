@@ -11,7 +11,8 @@ disc and a decrypted `EBOOT.ELF` from it; the build lifts the game on your machi
 ## Status
 Work in progress: the game boots, the menus work and a race renders, but nothing has been played through
 yet. Rendering fixes are kept in `patches/` as changes against ps3recomp, and the runner enables the ones the
-race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log.
+race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log, and
+[ROADMAP.md](ROADMAP.md) for what is planned next.
 
 | Area | State | How it was checked |
 |---|---|---|
@@ -24,7 +25,8 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Race exposure (was a nearly white picture) | Works | On screen; patch 0015, default on (`PS3RECOMP_ENG_WRITEBACK_SMALL=0` disables) |
 | Race motion blur (was a grainy background) | Works | On screen; patch 0016, default on (`PS3RECOMP_FP_HR_ALIAS=0` disables) |
 | Right edge of the race picture (was a dark strip) | Works | On screen; patch 0017, default on (`PS3RECOMP_ENG_SAMPLE_SUBRECT=0` disables) |
-| Race textures | Partly wrong | On screen: some surfaces still show placeholder textures; not investigated yet |
+| Exhaust, dust and smoke particles (were black boxes) | Works | On screen; patch 0018 (Vulkan 3D textures), default on (`PS3RECOMP_VK_TEXTURE_3D=0` disables) |
+| Texture quality in the race | Needs work | On screen: textures do not look as good as they should; not investigated yet |
 | Driving a full race to the finish | Untested | Only the start and a few seconds of racing |
 | Other tracks, vehicles, weather and time of day | Untested | |
 | Festival (career), time trial, split screen | Untested | |
@@ -32,6 +34,7 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Game controller | Untested | Keyboard only so far |
 | Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
 | Performance and frame rate | Untested | Not measured |
+| Higher resolutions than 1280×720 | Planned | Not implemented; the renderer runs at the game's native resolution and the window scales it |
 | Trophies | Untested | |
 | Online play | Not supported | Runs offline (`cellNetCtl` not initialised) |
 

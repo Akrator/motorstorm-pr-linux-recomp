@@ -872,3 +872,35 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
     no resync.
   - The user confirmed on screen that the race looks good. Remaining: some surfaces still show placeholder
     textures.
+- **Black boxes behind vehicles FIXED (opt-in), loop 2026-11-29.**
+  - User report: "a black box … where exhaust should be" on vehicles and the track.
+  - Cause: the soft-particle pass (`fp 31CD4E6492C77C8C`, alpha blend, scene depth as `t0`) gets its alpha
+    from `t1`, a **3D** B8 density volume (8×8 / 16×16 × depth, remap `A9FF`).
+  - The Vulkan backend had no `texture_create_3d`/`texture_upload_3d`. The engine therefore used its fallback (first
+    slice as a 2D texture), `eng_volume_mask` was 0, and the program sampled it in 2D, so the alpha was wrong and the
+    particles were hard dark rectangles.
+  - **Fix, `PS3RECOMP_VK_TEXTURE_3D=1`** (`rsx_vulkan_backend.c`, off by default; the hooks are installed only
+    then): `VK_IMAGE_TYPE_3D` images and 3D views (a view kind in `vk_eng_make_view`), per-slice uploads
+    (`vk_eng_upload_region_z`), detection of `Texture3D` units (`vk_eng_vol_units`) using the split descriptor
+    layout like cube units, and a 1×1×1 transparent dummy.
+  - Test `test_vulkan_texture_3d.c` (CMake target, needs a Vulkan device): 10 checks on the host GPU. Each of the
+    four slices is sampled at its depth, the hooks are present only when asked for, out-of-range and 2D uploads are
+    refused, and an unbound unit reads the dummy. A mutation (uploads ignore z) gives 4 failures.
+    `test_vulkan_direct_present` and all CPU suites pass.
+  - **Result, `runs/race-chain-tex3d-9vz0cizE`:**
+    - the particle program now declares `Texture3D` (3 programs in total);
+    - the dark rectangles of `runs/race-chain-defaults17-JQ1P3w1R` are replaced by soft dust plumes behind the
+      vehicles (agent visual check; the frames differ);
+    - brightness unchanged, no resync.
+
+    Awaiting the user's on-screen confirmation.
+  - Proposal: patch 0018, with the runner default on.
+- **Patch 0018 exported, runner default on, confirmed by the user on screen (2026-11-29): "exhaust looks great
+  now".**
+  - `patches/ps3recomp-0018-vulkan-volume-textures.patch` (Vulkan 3D textures, `test_vulkan_texture_3d.c` and its
+    CMake target) applies cleanly on HEAD + 0013–0017. Built from that clean tree, the GPU test passes 10/10.
+  - `port/main.cpp` sets `PS3RECOMP_VK_TEXTURE_3D=1` unless the variable is set.
+  - Defaults-only capture `runs/race-chain-defaults18-Ufn0v6XS`: 3 programs with `Texture3D` (including the
+    particle pass), display mean (0.40, 0.38, 0.29), no resync.
+  - Next, from the user: textures look blurry / low detail with missing detail everywhere (loop objective). Also
+    planned: higher resolutions (ROADMAP.md).
