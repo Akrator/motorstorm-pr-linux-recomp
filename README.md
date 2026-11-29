@@ -9,17 +9,32 @@ disc and a decrypted `EBOOT.ELF` from it; the build lifts the game on your machi
 `.gitignore` is an allowlist for that reason.
 
 ## Status
-The port builds, plays the intro in a Vulkan window, renders menu text and accepts keyboard input;
-menus can be navigated through character selection into a race. The controls screen renders with
-fully legible labels. The nearly white race frame was auto-exposure stuck at its maximum, because the
-title reads small render targets back with the CPU; patch 0015 writes them back to guest memory, and the
-runner enables it by default (`PS3RECOMP_ENG_WRITEBACK_SMALL=4096`, set `0` to disable). The grainy
-background came from motion blur reading garbage velocities: the velocity shaders pack two half-floats by
-reading the 32-bit register that shares their storage on NV40, which patch 0016 models in the fragment
-decompiler (on by default in the runner, `PS3RECOMP_FP_HR_ALIAS=0` disables it). The race now renders
-cleanly in headless captures; it is not yet confirmed on a host screen. Vulkan windowing, font, render-target
-write-back and register-aliasing fixes live in `patches/` as changes against ps3recomp.
-See [NOTES.md](NOTES.md) for the evidence and working log.
+Work in progress: the game boots, the menus work and a race renders, but nothing has been played through
+yet. Rendering fixes are kept in `patches/` as changes against ps3recomp, and the runner enables the ones the
+race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log.
+
+"Headless" means verified in an automated capture without a window, not yet seen on a host screen.
+
+| Area | State | How it was checked |
+|---|---|---|
+| Build: lift and compile on Linux x86-64 | Works | Local builds |
+| Vulkan window on Wayland | Works | On screen (patch 0013) |
+| Intro video | Works | On screen |
+| Menu text and layout | Works | On screen (patch 0014) |
+| Keyboard input, menu navigation | Works | On screen; SDL uses physical key positions (on QWERTZ, **Y** confirms, arrows move) |
+| Entering a race (Free Play, Kanaloa Bay) | Works | On screen and in scripted headless runs |
+| Race exposure (was a nearly white picture) | Fixed, headless only | Patch 0015, default on (`PS3RECOMP_ENG_WRITEBACK_SMALL=0` disables) |
+| Race motion blur (was a grainy background) | Fixed, headless only | Patch 0016, default on (`PS3RECOMP_FP_HR_ALIAS=0` disables) |
+| Dark strip at the right edge of the race | In progress | Cause found (cropped post-process reads); opt-in fix under test |
+| Driving a full race to the finish | Untested | Only the start and a few seconds of racing |
+| Other tracks, vehicles, weather and time of day | Untested | |
+| Festival (career), time trial, split screen | Untested | |
+| Audio | Untested | Output configuration was fixed (patch 0004); sound not verified |
+| Game controller | Untested | Keyboard only so far |
+| Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
+| Performance and frame rate | Untested | Not measured |
+| Trophies | Untested | |
+| Online play | Not supported | Runs offline (`cellNetCtl` not initialised) |
 
 ## Layout
 | Path | What |
