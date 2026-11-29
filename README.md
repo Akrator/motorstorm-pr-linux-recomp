@@ -27,7 +27,7 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Right edge of the race picture (was a dark strip) | Works | On screen; patch 0017, default on (`PS3RECOMP_ENG_SAMPLE_SUBRECT=0` disables) |
 | Exhaust, dust and smoke particles (were black boxes) | Works | On screen; patch 0018 (Vulkan 3D textures), default on (`PS3RECOMP_VK_TEXTURE_3D=0` disables) |
 | Texture sharpness | Improved | On screen; patch 0019: the game's LOD bias and 16x anisotropic filtering, default on (`PS3RECOMP_ENG_LOD_BIAS=0`, `PS3RECOMP_VK_ANISO=0` disable) |
-| Ground texture resolution | Needs work | On screen: the ground still looks low-resolution; the race renders at 1265×711 and is scaled up (see higher resolutions) |
+| Ground texture resolution | Improved | Sharper with `PS3RECOMP_RES_SCALE=2` (patch 0022); at the native 1265×711 it still looks low-resolution |
 | Driving a full race to the finish | Untested | Only the start and a few seconds of racing |
 | Other tracks, vehicles, weather and time of day | Untested | |
 | Festival (career), time trial, split screen | Untested | |
@@ -36,7 +36,7 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
 | Race loading time | Works | About 10 s instead of 100 s in headless runs; patch 0020 (real `sys_lwcond` wake-ups), default on (`PS3RECOMP_LWCOND_WAKE=0` disables) |
 | Performance and frame rate | Untested | Not measured |
-| Higher resolutions than 1280×720 | Planned | Not implemented; the renderer runs at the game's native resolution and the window scales it |
+| Higher resolutions than 1280×720 | Works | On screen at 2× (2560×1440 internally); patch 0022, opt-in: `PS3RECOMP_RES_SCALE=2` (1–4). Shadow maps and small buffers stay at native size (`PS3RECOMP_RES_SCALE_FILTER=all` scales everything) |
 | Trophies | Untested | |
 | Online play | Not supported | Runs offline (`cellNetCtl` not initialised) |
 

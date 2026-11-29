@@ -5,9 +5,8 @@ status table in the [README](README.md); the evidence and working log are in [NO
 into `patches/` as changes against ps3recomp, with a regression test each.
 
 ## Rendering
-1. **Higher resolutions** (next). An internal resolution scale (for example 2560×1440 from the native 1280×720):
-   render targets, viewports, scissors and post-processing scaled together, while anything the game reads back with
-   the CPU stays at native size. The ground in particular still looks low-resolution at the native 1265×711.
+1. **Higher resolutions, follow-ups.** Decide whether 2× becomes the default; scale point sprites and line widths;
+   check 3× and 4× on screen.
 2. **Other tracks, vehicles, weather and time of day.** So far only Kanaloa Bay in daylight has been checked.
    Night and rain stress lighting, fog and post-processing differently.
 3. **Split screen.** Two viewports, with scissors and post-processing per view.
@@ -33,5 +32,7 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Exhaust, dust and smoke particles (black boxes), patch 0018.
 - Texture sharpness: the game's LOD bias and 16× anisotropic filtering, patch 0019.
 - Race loading time: about 10 s instead of about 100 s (real `sys_lwcond` wake-ups), patch 0020.
+- Quitting (closing the window) no longer hangs, patch 0021.
+- Higher resolutions: `PS3RECOMP_RES_SCALE=2` renders at 2560×1440 internally, patch 0022.
 
 Online play is out of scope: the port runs offline.

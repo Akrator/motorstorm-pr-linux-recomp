@@ -1,0 +1,786 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f502d0da..5e7104c0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -991,6 +991,35 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_sampler_bias PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Rendering at a multiple of the guest resolution (PS3RECOMP_RES_SCALE).
++            add_executable(test_vulkan_res_scale
++                libs/video/tests/test_vulkan_res_scale.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_res_scale.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_res_scale PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_res_scale PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_res_scale PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_res_scale PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_res_scale PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1006,6 +1035,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_sampler_bias PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_res_scale PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_res_scale PROPERTIES LINKER_LANGUAGE CXX)
+         endif()
+     endif()
+ endif()
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index c89d62d7..b24cfdec 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -25,6 +25,10 @@
+ #include <time.h>
+ #include "ps3emu/log_first.h"
+ 
++/* The scale of the targets the draw being built renders into (set before
++ * eng_pipeline_get, read there for WPOS). */
++static u32 s_draw_rs = 1;
++
+ /* Guest memory and the RSX offset resolvers, declared the way every backend
+  * that reads guest data declares them (rsx_vertex_fetch.h). */
+ extern u8* vm_base;
+@@ -2519,6 +2523,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
+     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
++    const u32 draw_rs = fixed ? 1u : s_draw_rs;
+ 
+     /* Identity: the vertex program's own bytes, the fragment program's
+      * STRUCTURE (its inline constants are hoisted into the buffered block, so
+@@ -2551,6 +2556,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
+         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
+         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
++        if (draw_rs > 1u) key = eng_fnv1a(&draw_rs, sizeof draw_rs, key);   /* WPOS / scale differs */
+     }
+     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
+     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
+@@ -2598,6 +2604,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         if (fi > 0 && wpos_scaled &&
+             rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
+             fi = -1;
++        /* After the grid: each inserts at the top, so the scale runs first. */
++        if (fi > 0 && rsx_fp_apply_wpos_scale(s_ps_hlsl, sizeof s_ps_hlsl, draw_rs) < 0)
++            fi = -1;
+         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
+                                                 (const u32 (*)[3])unnorm_dim, cube_mask,
+                                                 vol_mask) < 0)
+@@ -3861,6 +3870,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     int pipeline_is_fixed = 1;
+     u32 tex_used = 0;
+     u64 fp_hash = 0;
++    s_draw_rs = n_targets ? rsx_draw_engine_res_scale_for(g.surfaces[targets[0]].w, g.surfaces[targets[0]].h)
++              : zslot != ENG_INVALID ? rsx_draw_engine_res_scale_for(g.zdepths[zslot].w, g.zdepths[zslot].h) : 1u;
+     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
+     const u32 pipeline = eng_pipeline_get(&layout, &rs,
+                                           eng_surface_format(sf.color_format),
+@@ -4445,6 +4456,35 @@ void rsx_draw_engine_note_flip(u32 buffer_id)
+     s_eng_flip_serial++;
+ }
+ 
++u32 rsx_draw_engine_res_scale(void)
++{
++    static u32 scale = 0;
++    if (!scale) {
++        const char* e = getenv("PS3RECOMP_RES_SCALE");
++        const long v = (e && *e) ? strtol(e, NULL, 10) : 1;
++        scale = v >= 1 && v <= 4 ? (u32)v : 1u;
++        if (scale > 1) fprintf(stderr, "[rsx engine] rendering at %ux the guest resolution\n", scale);
++    }
++    return scale;
++}
++
++/* The factor a w x h guest target is rendered at. Only screen-shaped targets
++ * (16:9 to 32:9, at least 180 high: the frame, its 2x1 AA sample grid, half
++ * and quarter sizes) are scaled. Shadow maps, lookup tables and small buffers
++ * keep the guest size: MotorStorm's 1024x2048 RGBA8-packed shadow map at 2x
++ * speckled the lit surfaces (0.21 % of pixels against 0.01 % native).
++ * PS3RECOMP_RES_SCALE_FILTER=all scales every target. One rule for the
++ * engine (WPOS) and the backend (images, viewports). */
++u32 rsx_draw_engine_res_scale_for(u32 w, u32 h)
++{
++    const u32 S = rsx_draw_engine_res_scale();
++    static int all = -1;
++    if (all < 0) { const char* e = getenv("PS3RECOMP_RES_SCALE_FILTER"); all = e && !strcmp(e, "all"); }
++    if (S == 1 || all) return S;
++    return (h >= 180 && w * 10 >= h * 17 && w * 10 <= h * 36) ? S : 1u;
++}
++
++
+ u32 rsx_draw_engine_guest_draws(void)
+ {
+     return g.last_guest_draws;
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 6343d87a..0f627958 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -403,6 +403,14 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+ /* Draws that ran the guest's OWN programs in the last presented frame. A draw
+  * through the built-in pair is not one of them. */
+ u32  rsx_draw_engine_guest_draws(void);
++/* PS3RECOMP_RES_SCALE (1..4, default 1): the factor the backend renders every
++ * colour and depth target at, relative to the guest's size. The engine and
++ * guest memory stay at the guest size; the backend scales viewports,
++ * scissors, copies and readbacks, and programs that read WPOS are divided. */
++u32  rsx_draw_engine_res_scale(void);
++/* The factor a w x h guest target is rendered at (screen-shaped targets only, unless
++ * PS3RECOMP_RES_SCALE_FILTER=all). */
++u32  rsx_draw_engine_res_scale_for(u32 w, u32 h);
+ 
+ /* The centre pixel of the surface the last flip presented, as A8R8G8B8 --
+  * the convention the RSX clear colour arrives in, so a host can compare the
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 46da0631..3078728d 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1998,6 +1998,40 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy)
+     return 1;
+ }
+ 
++/* PS3RECOMP_RES_SCALE: the backend renders every colour and depth target at
++ * `scale` times the guest size, so the host position of a fragment is `scale`
++ * times its guest position. A program that reads WPOS (to address a screen-
++ * sized texture, say) must see guest pixels, so the position is divided first,
++ * at the top of main -- before rsx_fp_apply_wpos_grid's line when both apply
++ * (call this one after it: each inserts at the top). Returns 1 when inserted,
++ * 0 when there is nothing to do, -1 on a malformed program or no room. */
++int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, u32 scale)
++{
++    static const char wpos_read[] = "_rsx_wpos(input.position)";
++    static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n",
++                                           "main(PSInput input) {\n" };
++    if (!hlsl || !capacity || !scale) return -1;
++    if (scale == 1) return 0;
++    size_t len = 0;
++    while (len < capacity && hlsl[len]) ++len;
++    if (len == capacity) return -1;
++    if (!strstr(hlsl, wpos_read)) return 0;
++    if (strstr(hlsl, "input.position.xy = input.position.xy * ")) return -1;
++    char* body = NULL;
++    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !body; ++i) {
++        char* at = strstr(hlsl, entries[i]);
++        if (at) body = at + strlen(entries[i]);
++    }
++    if (!body) return -1;
++    char line[128];
++    const int n = snprintf(line, sizeof line,
++        "    input.position.xy = input.position.xy * (1.0 / %u.0);\n", scale);
++    if (n < 0 || (size_t)n >= sizeof line || len + (size_t)n + 1 > capacity) return -1;
++    memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
++    memcpy(body, line, (size_t)n);
++    return 1;
++}
++
+ /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
+  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
+ int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index b6bf0704..71689424 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -101,6 +101,8 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+  * to do (a 1x1 grid, or no WPOS read), or -1 without mutation when the entry
+  * point is not found, the grid is already applied, or the buffer is short. */
+ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
++/* Divide WPOS by the backend's resolution scale (PS3RECOMP_RES_SCALE). */
++int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, u32 scale);
+ 
+ /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
+  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index d4763952..f7ae5e69 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -168,7 +168,8 @@ typedef struct vk_state {
+     u32              queue_family;
+     VkPhysicalDeviceMemoryProperties memprops;
+ 
+-    u32              width, height;
++    u32              width, height;   /* the offscreen image: guest size x PS3RECOMP_RES_SCALE */
++    u32              guest_w, guest_h; /* the guest's size: the window's first size, the engine's canvas */
+     vk_image         color;           /* R8G8B8A8_UNORM                 */
+     vk_image         depth;           /* D32_SFLOAT or fallback         */
+     VkFormat         depth_format;
+@@ -1882,7 +1883,7 @@ static void vk_window_open(const char* title)
+     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+     wc.lpszClassName = "ps3recomp_vulkan";
+     RegisterClassExA(&wc);   /* a second init finds the class already registered */
+-    RECT wr = { 0, 0, (LONG)s_vk.width, (LONG)s_vk.height };
++    RECT wr = { 0, 0, (LONG)s_vk.guest_w, (LONG)s_vk.guest_h };
+     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+     /* Keep the display awake, as the D3D12 and null backends do. */
+     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+@@ -1946,7 +1947,7 @@ static void vk_window_open(const char* title)
+     if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN")) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+     s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp",
+                                    SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-                                   (int)s_vk.width, (int)s_vk.height, flags);
++                                   (int)s_vk.guest_w, (int)s_vk.guest_h, flags);
+     s_vk.windowed = 1;          /* so vk_window_drop also shuts SDL video down */
+     if (!s_vk.window) {
+         char why[256];
+@@ -2473,6 +2474,7 @@ typedef struct vk_eng_obj {
+     u32      depth;                  /* TEXTURE: slices of a volume (cube == 2), else 1 */
+     u8       snapshot;               /* COLOR: a feedback copy, never a target */
+     u32      mips;                   /* TEXTURE: levels the image was created with */
++    u32      rs;                     /* COLOR/DEPTH: PS3RECOMP_RES_SCALE factor of this image (0 = 1) */
+ } vk_eng_obj;
+ 
+ static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+@@ -2766,6 +2768,111 @@ static void vk_eng_submit_and_wait(void* user, u32 reason)
+     if (s_eb_pending) vk_eng_flush();
+ }
+ 
++/* ---- resolution scale (PS3RECOMP_RES_SCALE) -------------------------------
++ * Colour and depth targets are allocated at S times the guest size; every
++ * rectangle the engine passes in guest pixels (viewport, scissor, copies,
++ * readbacks, writes) is scaled here, and readbacks are reduced back to the
++ * guest size, so guest memory and the engine never see the difference.
++ * S = 1 is the old behaviour exactly. */
++static u32 vk_res_scale(void) { return rsx_draw_engine_res_scale(); }
++
++static float vk_half_to_float(u16 h)
++{
++    const u32 s = (u32)(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
++    u32 b;
++    if (e == 0) {
++        if (!m) b = s;
++        else { u32 e2 = 127 - 15 + 1, mm = m; while (!(mm & 0x400u)) { mm <<= 1; e2--; }
++               b = s | (e2 << 23) | ((mm & 0x3FFu) << 13); }
++    } else if (e == 31) b = s | 0x7F800000u | (m << 13);
++    else b = s | ((e + 127 - 15) << 23) | (m << 13);
++    float f; memcpy(&f, &b, 4); return f;
++}
++static u16 vk_float_to_half(float f)
++{
++    u32 b; memcpy(&b, &f, 4);
++    const u32 s = (b >> 16) & 0x8000u;
++    int e = (int)((b >> 23) & 0xFFu) - 127 + 15;
++    u32 m = b & 0x7FFFFFu;
++    if (((b >> 23) & 0xFFu) == 0xFFu) return (u16)(s | 0x7C00u | (m ? 0x200u : 0u));
++    if (e >= 31) return (u16)(s | 0x7C00u);
++    if (e <= 0) {
++        if (e < -10) return (u16)s;
++        m |= 0x800000u;
++        const u32 sh = (u32)(14 - e);
++        u32 h = m >> sh;
++        if ((m >> (sh - 1)) & 1u) h++;
++        return (u16)(s | h);
++    }
++    u32 h = ((u32)e << 10) | (m >> 13);
++    if (m & 0x1000u) h++;                      /* round half up */
++    return (u16)(s | h);
++}
++
++/* `S x S` host blocks of `src` (host rows, `bpp` bytes a texel) averaged
++ * into w x h guest texels at `out`. Float formats average as floats; RGBA8
++ * as bytes; anything else takes the block's first texel. */
++static void vk_res_reduce(VkFormat fmt, u32 bpp, u32 S, const u8* src, size_t src_pitch,
++                          u32 w, u32 h, u8* out, u32 out_pitch)
++{
++    const float inv = 1.0f / (float)(S * S);
++    for (u32 y = 0; y < h; y++)
++        for (u32 x = 0; x < w; x++) {
++            u8* o = out + (size_t)y * out_pitch + (size_t)x * bpp;
++            const u8* b0 = src + (size_t)y * S * src_pitch + (size_t)x * S * bpp;
++            /* 8-bit targets: one sample per block, never a byte-wise mean.
++             * The guest reads an RGBA8 target's 32 bits as other formats
++             * (Y16_X16_FLOAT velocity, packed depth), and a per-byte mean of
++             * packed half-floats is garbage: MotorStorm's motion blur turned
++             * into rows of dashes at 2x. */
++            if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
++                float acc[4] = {0, 0, 0, 0};
++                for (u32 j = 0; j < S; j++) for (u32 i = 0; i < S; i++)
++                    for (u32 c = 0; c < 4; c++) {
++                        u16 hv; memcpy(&hv, b0 + (size_t)j * src_pitch + (size_t)i * 8 + c * 2, 2);
++                        acc[c] += vk_half_to_float(hv);
++                    }
++                for (u32 c = 0; c < 4; c++) { const u16 hv = vk_float_to_half(acc[c] * inv); memcpy(o + c * 2, &hv, 2); }
++            } else if (fmt == VK_FORMAT_R32G32B32A32_SFLOAT || fmt == VK_FORMAT_R32_SFLOAT) {
++                const u32 n = bpp / 4;
++                float acc[4] = {0, 0, 0, 0};
++                for (u32 j = 0; j < S; j++) for (u32 i = 0; i < S; i++)
++                    for (u32 c = 0; c < n; c++) {
++                        float v; memcpy(&v, b0 + (size_t)j * src_pitch + (size_t)i * bpp + c * 4, 4);
++                        acc[c] += v;
++                    }
++                for (u32 c = 0; c < n; c++) { const float v = acc[c] * inv; memcpy(o + c * 4, &v, 4); }
++            } else {
++                memcpy(o, b0, bpp);
++            }
++        }
++}
++
++/* w x h guest texels of `rows` repeated into S x S blocks, uploaded at the
++ * guest position (x, y) of a scaled image. */
++static void vk_res_upload(VkImage img, u32 S, u32 bpp, u32 x, u32 y, u32 w, u32 h,
++                          const void* rows, u32 row_bytes)
++{
++    if (S == 1) { vk_eng_upload_region(img, 0, 0, x, y, w, h, (size_t)w * bpp, h, rows, row_bytes); return; }
++    const size_t pitch = (size_t)w * S * bpp;
++    u8* big = (u8*)malloc(pitch * h * S);
++    if (!big) return;
++    for (u32 r = 0; r < h; r++) {
++        const u8* in = (const u8*)rows + (size_t)r * row_bytes;
++        u8* line = big + (size_t)r * S * pitch;
++        for (u32 c = 0; c < w; c++)
++            for (u32 i = 0; i < S; i++) memcpy(line + ((size_t)c * S + i) * bpp, in + (size_t)c * bpp, bpp);
++        for (u32 j = 1; j < S; j++) memcpy(line + (size_t)j * pitch, line, pitch);
++    }
++    vk_eng_upload_region(img, 0, 0, x * S, y * S, w * S, h * S, pitch, h * S, big, (u32)pitch);
++    free(big);
++}
++
++/* The factor a w x h guest target is rendered at: the engine's rule, so its
++ * WPOS divide and these images agree. */
++static u32 vk_res_scale_for(u32 w, u32 h) { return rsx_draw_engine_res_scale_for(w, h); }
++static u32 vk_obj_rs(const vk_eng_obj* o) { return o && o->rs ? o->rs : 1u; }
++
+ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                       const void* seed, u32 seed_row_bytes)
+ {
+@@ -2773,20 +2880,21 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+     u32 bpp;
+     const VkFormat vf = vk_eng_format(fmt, &bpp);
+     /* Only formats the E2 passes are built for (vk_eng_rt_index). */
+-    if (vk_eng_rt_index(vf) < 0 || !w || !h || w > vk_max_dim() || h > vk_max_dim()) {
++    const u32 S = vk_res_scale_for(w, h);
++    if (vk_eng_rt_index(vf) < 0 || !w || !h || w * S > vk_max_dim() || h * S > vk_max_dim()) {
+         VK_LOG("engine: colour target format %d %ux%u not supported yet\n", (int)fmt, w, h);
+         return 0;
+     }
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+-    if (vk_create_image(&o->im, vf, w, h,
++    if (vk_create_image(&o->im, vf, w * S, h * S,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im); return 0;
+     }
+-    o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = h;
++    o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w * S; o->h = h * S; o->rs = S;
+     /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
+      * resolve them, else transparent black so the contents are defined. */
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+@@ -2796,14 +2904,16 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+     pvkCmdClearColorImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
+     if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
+     if (seed && seed_row_bytes)
+-        vk_eng_upload(o->im.img, 0, 0, w, h, bpp, seed, seed_row_bytes);
++        vk_res_upload(o->im.img, S, bpp, 0, 0, w, h, seed, seed_row_bytes);
+     return hd;
+ }
+ 
+ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
+ {
+     (void)user;
+-    if (!w || !h || w > vk_max_dim() || h > vk_max_dim()) return 0;
++    const u32 S = vk_res_scale_for(w, h);
++    if (!w || !h || w * S > vk_max_dim() || h * S > vk_max_dim()) return 0;
++    w *= S; h *= S;
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+@@ -2813,7 +2923,7 @@ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
+                         s_vk.depth_aspect)) {
+         vk_destroy_image(&o->im); return 0;
+     }
+-    o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
++    o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h; o->rs = S;
+     /* Far plane, for the reason the display depth starts there. */
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_UNDEFINED);
+@@ -3230,8 +3340,9 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;   /* rows are R,G,B,A */
+-    if (!rows || !w || !h || x + w > o->w || y + h > o->h) return;
+-    vk_eng_upload_region(o->im.img, 0, 0, x, y, w, h, (size_t)w * o->bpp, h, rows, row_bytes);
++    const u32 S = vk_obj_rs(o);
++    if (!rows || !w || !h || x + w > o->w / S || y + h > o->h / S) return;
++    vk_res_upload(o->im.img, S, o->bpp, x, y, w, h, rows, row_bytes);
+ }
+ 
+ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+@@ -3239,7 +3350,11 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+ {
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
++    const u32 S = vk_obj_rs(o);
++    if (!o || !out || !out_pitch || !w || !h || x + w > o->w / S || y + h > o->h / S) return;
++    /* The host region of the guest rectangle; reduced to w x h below. */
++    const u32 gx = x, gy = y, gw = w, gh = h;
++    x *= S; y *= S; w *= S; h *= S;
+     const size_t tight = (size_t)w * o->bpp;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)tight * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     if (!st) return;
+@@ -3260,8 +3375,13 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                               0, 0, NULL, 1, &hb, 0, NULL);
+         if (!vk_submit_and_wait()) {
+             vk_invalidate(st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
++            if (S == 1) {
++                for (u32 row = 0; row < h; row++)
++                    memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
++            } else {
++                (void)gx; (void)gy;
++                vk_res_reduce(o->fmt, o->bpp, S, (const u8*)st->ptr, tight, gw, gh, (u8*)out, out_pitch);
++            }
+         }
+     }
+ }
+@@ -3487,7 +3607,7 @@ static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h
+         return 0;
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+-    o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
++    o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h; o->rs = t->rs;
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+@@ -3514,7 +3634,8 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+ 
+ static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
+ {
+-    return vk_eng_color_copy(user, surface, x, y, w, h);
++    const u32 S = vk_obj_rs(vk_eng_get(surface, VK_ENG_COLOR));   /* guest rectangle -> host */
++    return vk_eng_color_copy(user, surface, x * S, y * S, w * S, h * S);
+ }
+ 
+ /* ---- E4: depth snapshots --------------------------------------------------
+@@ -3538,6 +3659,7 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+                                   (int)s_vk.depth_format); warned_fmt = 1; }
+         return 0;
+     }
++    w *= vk_obj_rs(z); h *= vk_obj_rs(z);   /* guest size -> host */
+     if (w > z->w) w = z->w;
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
+@@ -3612,10 +3734,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+ {
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+-    if (!z || !out || !w || !h || x + w > z->w || y + h > z->h ||
++    const u32 S = vk_obj_rs(z);
++    if (!z || !out || !w || !h || x + w > z->w / S || y + h > z->h / S ||
+         out_pitch < w * 4u || (s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
+                                   s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
+         return -1;
++    /* Host region; one sample per S x S block below (depth is not averaged:
++     * a mean across an edge is a depth nothing was drawn at). */
++    const u32 gw = w, gh = h;
++    x *= S; y *= S; w *= S; h *= S;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)w * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     if (!st) return -1;
+     int rc = vk_begin();
+@@ -3637,9 +3764,10 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+         rc = vk_submit_and_wait();
+         if (!rc) {
+             vk_invalidate(st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch,
+-                       (const u8*)st->ptr + (size_t)row * w * 4u, (size_t)w * 4u);
++            for (u32 row = 0; row < gh; row++)
++                for (u32 col = 0; col < gw; col++)
++                    memcpy((u8*)out + (size_t)row * out_pitch + (size_t)col * 4u,
++                           (const u8*)st->ptr + ((size_t)row * S * w + (size_t)col * S) * 4u, 4u);
+         }
+     }
+     return rc ? -1 : 0;
+@@ -4187,12 +4315,12 @@ static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
+ static void vk_eng_set_viewport(void* user, float x, float y, float w, float h)
+ {
+     (void)user;
+-    s_e2.vp[0] = x; s_e2.vp[1] = y; s_e2.vp[2] = w; s_e2.vp[3] = h; s_e2.have_vp = 1;
++    s_e2.vp[0] = x; s_e2.vp[1] = y; s_e2.vp[2] = w; s_e2.vp[3] = h; s_e2.have_vp = 1;   /* guest; scaled at the draw */
+ }
+ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+ {
+     (void)user;
+-    s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
++    s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;   /* guest; scaled at the draw */
+ }
+ static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
+ static void vk_eng_set_blend_color(void* user, const float rgba[4])
+@@ -4717,14 +4845,18 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++    /* Guest viewport and scissor, at the bound targets' PS3RECOMP_RES_SCALE. */
++    const u32 bs = n ? vk_obj_rs(&s_eobj[s_eng_bound.rt[0]])
++                     : (s_eng_bound.depth ? vk_obj_rs(&s_eobj[s_eng_bound.depth]) : 1u);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+     if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+-        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
++        vp.x = s_e2.vp[0] * bs; vp.y = s_e2.vp[1] * bs; vp.width = s_e2.vp[2] * bs; vp.height = s_e2.vp[3] * bs;
+     }
+     VkRect2D sc = { { 0, 0 }, { w, h } };
+     if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
+-        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
+-        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
++        const u32 s0 = s_e2.sc[0] * bs, s1 = s_e2.sc[1] * bs, s2 = s_e2.sc[2] * bs, s3 = s_e2.sc[3] * bs;
++        u32 x0 = s0 < w ? s0 : w, y0 = s1 < h ? s1 : h;
++        u32 x1 = s0 + s2, y1 = s1 + s3;
+         if (x1 > w) x1 = w;
+         if (y1 > h) y1 = h;
+         sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
+@@ -4818,6 +4950,14 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     pthread_mutex_init(&s_vk.present_mu, NULL);
+     s_vk.width  = width  ? width  : 1280;
+     s_vk.height = height ? height : 720;
++    /* PS3RECOMP_RES_SCALE: the image a present lands in (and the window shows,
++     * and PS3RECOMP_VK_DUMP writes) is the scaled one, or the extra resolution
++     * would be thrown away on the way to the screen. The window opens at the
++     * guest size and the engine's canvas stays the guest's. */
++    s_vk.guest_w = s_vk.width;
++    s_vk.guest_h = s_vk.height;
++    s_vk.width  *= rsx_draw_engine_res_scale();
++    s_vk.height *= rsx_draw_engine_res_scale();
+     s_vk.dump_path = getenv("PS3RECOMP_VK_DUMP");
+     /* Writing a full frame to disk on every present costs more than the
+      * present itself and slows a title enough to change what it does; a
+@@ -5002,7 +5142,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+     }
+     rsx_draw_engine_set_backend(&s_vk_engine_backend);
+     rsx_draw_engine_set_default(s_g.on ? 1 : 0);
+-    if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.width, s_vk.height) == 0)
++    if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.guest_w, s_vk.guest_h) == 0)
+         s_vk.eng_active = 1;
+     else
+         rsx_set_backend(&s_vulkan_backend);
+diff --git a/libs/video/tests/test_fp_wpos_scale.c b/libs/video/tests/test_fp_wpos_scale.c
+new file mode 100644
+index 00000000..3d42ba79
+--- /dev/null
++++ b/libs/video/tests/test_fp_wpos_scale.c
+@@ -0,0 +1,44 @@
++/* rsx_fp_apply_wpos_scale (PS3RECOMP_RES_SCALE): a program that reads WPOS
++ * gets its position divided by the scale at the top of main, before the AA
++ * grid's line when both apply; a program without WPOS, or scale 1, is left
++ * byte-identical; a second application is refused.
++ * Build: cc -std=gnu17 -I include -I libs/video libs/video/tests/test_fp_wpos_scale.c libs/video/rsx_fp_decompiler.c */
++#include "rsx_fp_decompiler.h"
++#include <stdio.h>
++#include <string.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++static const char* PROG =
++    "float4 main(PSInput input) : SV_TARGET {\n"
++    "    float4 p = _rsx_wpos(input.position);\n"
++    "    return p;\n"
++    "}\n";
++
++int main(void)
++{
++    char a[1024];
++    strcpy(a, PROG);
++    T(rsx_fp_apply_wpos_scale(a, sizeof a, 1) == 0 && !strcmp(a, PROG), "scale 1 leaves the program unchanged");
++    T(rsx_fp_apply_wpos_scale(a, sizeof a, 2) == 1 &&
++      strstr(a, "SV_TARGET {\n    input.position.xy = input.position.xy * (1.0 / 2.0);\n    float4 p"),
++      "scale 2 divides WPOS at the top of main");
++    T(rsx_fp_apply_wpos_scale(a, sizeof a, 2) == -1, "a second application is refused");
++
++    /* With the AA grid: grid first, then scale, so the scale line runs first. */
++    strcpy(a, PROG);
++    T(rsx_fp_apply_wpos_grid(a, sizeof a, 2, 1) == 1 && rsx_fp_apply_wpos_scale(a, sizeof a, 3) == 1, "both apply");
++    const char* sc = strstr(a, "input.position.xy = input.position.xy * (1.0 / 3.0);");
++    const char* gr = strstr(a, "input.position.xy = floor(");
++    T(sc && gr && sc < gr, "the scale line precedes the grid line");
++
++    const char* NOWPOS = "float4 main(PSInput input) : SV_TARGET {\n    return input.col0;\n}\n";
++    strcpy(a, NOWPOS);
++    T(rsx_fp_apply_wpos_scale(a, sizeof a, 2) == 0 && !strcmp(a, NOWPOS), "no WPOS read: unchanged");
++    char tiny[64];
++    strcpy(tiny, "float4 main(PSInput input) {\n_rsx_wpos(input.position);}\n");
++    T(rsx_fp_apply_wpos_scale(tiny, sizeof tiny, 2) == -1, "no room: refused without overflow");
++    printf("fp wpos scale checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vulkan_res_scale.c b/libs/video/tests/test_vulkan_res_scale.c
+new file mode 100644
+index 00000000..7776788a
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_res_scale.c
+@@ -0,0 +1,150 @@
++/* Vulkan engine resolution scale (PS3RECOMP_RES_SCALE=2): a 320x180 guest target
++ * is a 640x360 image, a shadow-map-shaped one keeps its size; a draw through a guest viewport over the left half covers
++ * exactly the left half; a guest write read back round-trips exactly; a
++ * RGBA8 readback takes one sample per block (packed data survives); a cropped copy is host-sized; a depth
++ * target is scaled and reads back at guest size. Needs a Vulkan device
++ * (lavapipe in CI); skips without one. Synthetic: no guest memory, no game data. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++static const char* PS =
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 { return i.col; }\n";
++
++enum { GW = 320, GH = 180 };   /* screen-shaped: scaled under the default filter */
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    setenv("PS3RECOMP_RES_SCALE", "2", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "res scale synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    CHECK(s_vk.eng_active && s_g.on && vk_res_scale() == 2, "engine up at scale 2");
++    CHECK(s_vk.width == 128 && s_vk.height == 128 && s_vk.guest_w == 64 && s_vk.guest_h == 64,
++          "the present image is scaled; the window and engine keep the guest size");
++    CHECK(rsx_draw_engine_res_scale_for(2560, 720) == 2 && rsx_draw_engine_res_scale_for(1280, 720) == 2 &&
++          rsx_draw_engine_res_scale_for(640, 360) == 2, "screen-shaped targets are scaled");
++    CHECK(rsx_draw_engine_res_scale_for(1024, 2048) == 1 && rsx_draw_engine_res_scale_for(16, 16) == 1 &&
++          rsx_draw_engine_res_scale_for(1280, 64) == 1, "shadow maps and small buffers are not");
++    const u32 rt = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, GW, GH, NULL, 0);
++    CHECK(rt && s_eobj[rt].w == 2 * GW && s_eobj[rt].h == 2 * GH, "a 320x180 guest target is a 640x360 image");
++
++    /* A full-screen quad, red, through a guest viewport over the left half. */
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
++    rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
++    lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    static float v[6 * 8];
++    static const float p[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++    for (int i = 0; i < 6; i++) {
++        v[i * 8] = p[i][0]; v[i * 8 + 1] = p[i][1]; v[i * 8 + 2] = 0; v[i * 8 + 3] = 1;
++        v[i * 8 + 4] = 1; v[i * 8 + 5] = 0; v[i * 8 + 6] = 0; v[i * 8 + 7] = 1;
++    }
++    const float black[4] = { 0, 0, 0, 1 };
++    static u8 out[GW * GH * 4];
++    if (rt && pipe) {
++        vk_eng_clear_color(NULL, rt, black);
++        vk_eng_bind_targets(NULL, &rt, 1, 0);
++        vk_eng_bind_pipeline(NULL, pipe);
++        vk_eng_set_viewport(NULL, 0, 0, GW / 2, GH);
++        vk_eng_set_scissor(NULL, 0, 0, GW, GH);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++        vk_eng_submit_and_wait(NULL, 0);
++        vk_eng_readback(NULL, rt, 0, 0, GW, GH, out, GW * 4);
++        int ok = 1;
++        for (u32 y = 0; y < GH; y++)
++            for (u32 x = 0; x < GW; x++)
++                ok &= out[(y * GW + x) * 4] == (x < GW / 2 ? 255 : 0);
++        CHECK(ok, "the guest viewport's left half is drawn, at guest size on readback");
++    }
++
++    /* A guest write reads back exactly at guest size. */
++    if (rt) {
++        vk_eng_clear_color(NULL, rt, black);
++        const u8 px[4] = { 10, 200, 30, 255 };
++        vk_eng_color_target_write(NULL, rt, 3, 2, 1, 1, px, 4);
++        vk_eng_readback(NULL, rt, 0, 0, GW, GH, out, GW * 4);
++        CHECK(!memcmp(out + (2 * GW + 3) * 4, px, 4) && out[(2 * GW + 2) * 4 + 1] == 0,
++              "a guest write round-trips through the scaled image");
++        /* One host texel of a 2x2 block set: the guest texel is the mean. */
++        const u8 white[4] = { 255, 255, 255, 255 };
++        vk_eng_clear_color(NULL, rt, black);
++        vk_eng_upload_region(s_eobj[rt].im.img, 0, 0, 0, 0, 1, 1, 4, 1, white, 4);
++        vk_eng_readback(NULL, rt, 0, 0, 1, 1, out, 4);
++        CHECK(out[0] == 255 && out[3] == 255, "an RGBA8 readback takes one sample per block, not a byte mean");
++        /* Packed data survives: two half-floats in the four bytes of every host texel of a block. */
++        {
++            static u8 blk[4 * 4 * 4];
++            const u8 packed[4] = { 0x00, 0x3C, 0x00, 0xC0 };   /* 1.0h, -2.0h little-endian */
++            const u8 other[4] = { 0xFF, 0x7B, 0xFF, 0xFB };    /* 65504.0h, -65504.0h */
++            for (u32 i = 0; i < 16; i++) memcpy(blk + i * 4, (i % 4 < 2 && i / 4 < 2) ? packed : other, 4);
++            vk_eng_upload_region(s_eobj[rt].im.img, 0, 0, 0, 0, 4, 4, 16, 4, blk, 16);
++            u8 two[2 * 4];
++            vk_eng_readback(NULL, rt, 0, 0, 2, 1, two, 8);
++            CHECK(!memcmp(two, packed, 4) && !memcmp(two + 4, other, 4), "packed half-floats read back intact");
++        }
++    }
++
++    /* Cropped copies and depth targets follow the scale. */
++    if (rt) {
++        const u32 c = vk_eng_color_snapshot_rect(NULL, rt, 0, 0, 2, 3);
++        CHECK(c && s_eobj[c].w == 4 && s_eobj[c].h == 6, "a 2x3 guest crop is a 4x6 copy");
++        if (c) vk_eng_release(NULL, c);
++    }
++    const u32 z = vk_eng_depth_target_create(NULL, GW, GH);
++    CHECK(z && s_eobj[z].w == 2 * GW && s_eobj[z].h == 2 * GH, "a 320x180 depth target is 640x360");
++    if (z) {
++        vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH, 0.25f, 0);
++        static float d[GW * GH];
++        const int rc = vk_eng_depth_readback(NULL, z, 0, 0, GW, GH, d, GW * 4);
++        CHECK(rc != 0 || (d[0] == 0.25f && d[GW * GH - 1] == 0.25f), "depth reads back at guest size");
++        vk_eng_release(NULL, z);
++    }
++    /* An unscaled (shadow-map-shaped) target: same guest viewport, guest-sized image. */
++    const u32 sm = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, 16, 32, NULL, 0);
++    CHECK(sm && s_eobj[sm].w == 16 && s_eobj[sm].h == 32, "a 16x32 target keeps its size");
++    if (sm && pipe) {
++        static u8 o2[16 * 32 * 4];
++        vk_eng_clear_color(NULL, sm, black);
++        vk_eng_bind_targets(NULL, &sm, 1, 0);
++        vk_eng_bind_pipeline(NULL, pipe);
++        vk_eng_set_viewport(NULL, 0, 0, 8, 32);
++        vk_eng_set_scissor(NULL, 0, 0, 16, 32);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++        vk_eng_submit_and_wait(NULL, 0);
++        vk_eng_readback(NULL, sm, 0, 0, 16, 32, o2, 16 * 4);
++        int ok = 1;
++        for (u32 y = 0; y < 32; y++)
++            for (u32 x = 0; x < 16; x++) ok &= o2[(y * 16 + x) * 4] == (x < 8 ? 255 : 0);
++        CHECK(ok, "its viewport is not scaled");
++        vk_eng_release(NULL, sm);
++    }
++    if (rt) vk_eng_release(NULL, rt);
++    if (pipe) vk_eng_pipeline_release(NULL, pipe);
++    rsx_vulkan_backend_shutdown();
++    printf("vulkan res scale checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

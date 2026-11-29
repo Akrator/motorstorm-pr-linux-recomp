@@ -1012,3 +1012,37 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   extra resolution was discarded before the window. `s_vk.width/height` are now the scaled offscreen size, while
   `guest_w/guest_h` stay for the window's first size and the engine's canvas (GPU test 9 checks). The user also
   reports **artefacts at 2× and 3×: lines/seams, shifted effects, flicker/noise** (not yet investigated).
+- **2× speckles traced to the scaled shadow map (2026-11-29).** The 2× frame had single-pixel dark and bright
+  speckles: 0.214 % of pixels against 0.010 % native (3×3-median outliers > 0.2 luma).
+  - The resolution scale is now per target (`vk_eng_obj.rs`); viewport and scissor are stored in guest units and
+    scaled at the draw by the bound target's factor.
+  - With `PS3RECOMP_RES_SCALE_FILTER=screen`, only 16:9–32:9 targets at least 180 high are scaled. This leaves the
+    1024×2048 RGBA8-packed shadow map, LUTs and small buffers at guest size.
+  - Capture `runs/race-chain-res2filt-080J0iGC`: speckle 0.018 %, loading 10 s, no resync.
+  - Open: WPOS-reading shaders still divide by the global scale, which is wrong if one draws into an unscaled
+    target; the next step is to make the filter the default when the scale is above 1.
+- **2× artefacts fixed (2026-11-29).** Capture `runs/race-chain-res2pt-G0aASu3J`: speckle 0.039 % (native 0.010 %,
+  everything-scaled 0.214 %), smooth motion blur, HUD aligned, loading 11 s, no resync.
+  - **Filter on by default:** `rsx_draw_engine_res_scale_for(w,h)` in the engine is the single rule, also used by the
+    backend: screen-shaped targets only (16:9–32:9, h ≥ 180); `PS3RECOMP_RES_SCALE_FILTER=all` scales everything.
+    The WPOS divide now uses the bound target's factor (`s_draw_rs`, part of the pipeline key).
+  - **Motion-blur dashes:** a `Y16_X16_FLOAT` read of an RGBA8 target goes through `eng_surface_to_guest`, i.e. a
+    readback. The 2× readback averaged each block byte by byte, which corrupts packed half-floats. RGBA8/BGRA8
+    readbacks now take one sample per block; FP16/FP32 still average.
+  - GPU test `test_vulkan_res_scale`: 14 checks (rule, unscaled-target viewport, packed data intact).
+  - Known: a small unscaled colour target bound with a large scaled depth target would mismatch (none seen).
+- **RPCS3 reference comparison (2026-11-29).** RPCS3 now runs headless for side-by-side checks:
+  - Setup: gamescope `--backend headless` with a separate config in `runs/rpcs3-ref/` (git-ignored; keyboard pad
+    handler, scratch `dev_hdd0`). It must not live under `/tmp`: RPCS3 refuses temporary locations.
+  - The user's config names a Steam Deck GPU ("AMD Custom GPU 0405"), which made RPCS3 swap renderers in a loop
+    here; the copy sets the RX 7900 XTX.
+  - Screenshots via `GAMESCOPE_WAYLAND_DISPLAY=gamescope-0 gamescopectl screenshot <path>`; keys via
+    `DISPLAY=:2 xdotool` (Cross = X).
+  - Compared Kanaloa Bay at race start (RPCS3 timer 00:01.06, port 2× 00:00.96), both downscaled to 1280×720.
+  - **Brightness/contrast:** the port is darker and flatter: mean RGB 101/94/74 vs 131/127/100, std about 45 vs
+    66, HSV value 107 vs 142. The sky is dark slate blue in the port and bright light blue in RPCS3. Suspects:
+    exposure still too low, a missing or weak bloom/glow add, or a gamma step.
+  - **HUD:** timer, position and lap digits are much smaller in the port and drawn on plain dark bands; RPCS3 shows
+    large bold digits on torn-edge plates. This is independent of the resolution scale. Suspect the HUD glyph/quad
+    size path (cellFont HLE scale, or sprite sizing).
+  - Shadows, reflections and model detail need a closer same-viewpoint comparison.
