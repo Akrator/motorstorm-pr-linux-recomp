@@ -494,6 +494,26 @@ int main(int argc, char** argv)
         setenv("PS3RECOMP_VK_TEXTURE_3D", "1", 0);
 #endif
     }
+    /* Texture sharpness (ps3recomp patch 0019): honour the title's LOD bias
+     * (-0.8 on most scene textures), and filter mipmapped textures with 16x
+     * anisotropy -- an enhancement over the console, which mostly asks for none,
+     * so the ground at grazing angles does not smear. Off with
+     * PS3RECOMP_ENG_LOD_BIAS=0 / PS3RECOMP_VK_ANISO=0 (or =1 for the title's own
+     * per-texture request). */
+    if (!getenv("PS3RECOMP_ENG_LOD_BIAS")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_ENG_LOD_BIAS", "1");
+#else
+        setenv("PS3RECOMP_ENG_LOD_BIAS", "1", 0);
+#endif
+    }
+    if (!getenv("PS3RECOMP_VK_ANISO")) {
+#ifdef _WIN32
+        _putenv_s("PS3RECOMP_VK_ANISO", "16");
+#else
+        setenv("PS3RECOMP_VK_ANISO", "16", 0);
+#endif
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(argv[1]);

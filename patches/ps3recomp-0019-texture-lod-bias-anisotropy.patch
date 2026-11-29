@@ -1,0 +1,390 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 29a71f51..f502d0da 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -962,6 +962,35 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_texture_3d PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Samplers honour the RSX LOD bias (PS3RECOMP_ENG_LOD_BIAS).
++            add_executable(test_vulkan_sampler_bias
++                libs/video/tests/test_vulkan_sampler_bias.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_sampler_bias.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_sampler_bias PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_sampler_bias PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_sampler_bias PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_sampler_bias PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_sampler_bias PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -972,6 +1001,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_texture_3d PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_sampler_bias PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_sampler_bias PROPERTIES LINKER_LANGUAGE CXX)
+         endif()
+     endif()
+ endif()
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 9dc7ddaf..c89d62d7 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1909,6 +1909,27 @@ static u8 eng_border_class(u32 format, u32 border)
+     return 3u;                                     /* not expressible: edge clamp */
+ }
+ 
++/* TEXTURE_FILTER's LOD bias: bits 0..12, two's complement, 1/256 steps.
++ * MotorStorm: Pacific Rift asks for -0.8 on most mipmapped scene textures;
++ * dropped, every one sampled 0.8 levels too coarse and the race looked soft. */
++static float eng_lod_bias(u32 filter)
++{
++    int b = (int)(filter & 0x1FFFu);
++    if (b & 0x1000) b -= 0x2000;
++    return (float)b / 256.0f;
++}
++
++/* PS3RECOMP_ENG_LOD_BIAS=1 (off by default): pass the bias to the backend. */
++static int s_lod_bias_on = -1;           /* -1 unread; tests reset it */
++static int eng_lod_bias_on(void)
++{
++    if (s_lod_bias_on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_LOD_BIAS");
++        s_lod_bias_on = e && *e && atoi(e) != 0;
++    }
++    return s_lod_bias_on;
++}
++
+ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
+                                rsx_be_sampler_desc* out)
+ {
+@@ -1921,6 +1942,11 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
+     out->wrap_s = (u8)(wrap & 0xFu);
+     out->wrap_t = (u8)((wrap >> 8) & 0xFu);
+     out->wrap_r = (u8)((wrap >> 16) & 0xFu);
++    out->lod_bias = eng_lod_bias_on() ? eng_lod_bias(filter) : 0.0f;
++    {   /* RPCS3 fragment_texture::max_aniso: 1x, 2x, 4x, 6x, 8x, 10x, 12x, 16x. */
++        static const u8 aniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
++        out->max_aniso = aniso[(control0 >> 4) & 7u];
++    }
+     out->min_lod = (float)((control0 >> 19) & 0xFFFu) / 256.0f;
+     out->max_lod = out->mip_present ? (float)((control0 >> 7) & 0xFFFu) / 256.0f
+                                     : 0.0f;
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 69b1c99e..6343d87a 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -74,6 +74,13 @@ typedef struct rsx_be_sampler_desc {
+      * title's chroma planes border at 0x80, neutral). */
+     u8  border;
+     float min_lod, max_lod;
++    /* TEXTURE_FILTER bits 0..12: signed LOD bias in 1/256 steps (RPCS3's
++     * fragment_texture::bias). Zero unless PS3RECOMP_ENG_LOD_BIAS=1. */
++    float lod_bias;
++    /* TEXTURE_CONTROL0 bits 4..6: the maximum anisotropy the title asks for
++     * (1, 2, 4, 6, 8, 10, 12, 16). A backend applies it only when told to
++     * (Vulkan: PS3RECOMP_VK_ANISO). 0 = not decoded (treated as 1). */
++    u8 max_aniso;
+ } rsx_be_sampler_desc;
+ 
+ /* The NV4097 render state a pipeline is built from: rsx_live_draw.c's
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 85360832..d4763952 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -238,6 +238,8 @@ typedef struct vk_state {
+     int              eng_active;      /* the register-file engine drives us */
+     int              bc_ok;           /* textureCompressionBC enabled       */
+     int              depth_bounds_ok; /* depthBounds enabled                */
++    int              aniso_ok;        /* samplerAnisotropy enabled          */
++    float            aniso_max;       /* maxSamplerAnisotropy               */
+     int              depth_clamp_ok;  /* depthClamp enabled                 */
+     int              indep_blend_ok;  /* independentBlend: per-target MRT state */
+     u32              max_dim;         /* maxImageDimension2D of the device  */
+@@ -3711,7 +3713,7 @@ static struct {
+ } s_e2;
+ 
+ #define VK_ENG_SAMP_CACHE 64
+-static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
++static struct { u64 key; u64 aniso; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
+ static u32 s_esamp_count;
+ 
+ static void vk_eng_drop_framebuffers(void)
+@@ -4281,15 +4283,61 @@ static int vk_eng_ensure_indices(VkDeviceSize bytes)
+ 
+ /* rsx_be_sampler_desc is the registers decoded the D3D12 way; the wrap codes
+  * stay the guest's 1..8, which vk_gcm_wrap already translates. */
++/* The anisotropy a sampler gets. PS3RECOMP_VK_ANISO (read once into `mode`):
++ * unset/0 none, as before; 1 the title's own per-texture request
++ * (TEXTURE_CONTROL0, rsx_be_sampler_desc.max_aniso); N >= 2 at least N on
++ * mipmapped textures -- an enhancement over the console, which mostly asks for
++ * none: MotorStorm: Pacific Rift's ground, seen at grazing angles through a
++ * single mip level, smears without it. Capped at the device limit; 1 means
++ * off. Pure, for the tests. */
++static float vk_eng_effective_aniso(const rsx_be_sampler_desc* d, int mode, float device_max)
++{
++    if (mode <= 0 || device_max < 1.0f) return 1.0f;
++    float a = d->max_aniso ? (float)d->max_aniso : 1.0f;
++    if (mode >= 2 && d->mip_present && a < (float)mode) a = (float)mode;
++    return a > device_max ? device_max : a;
++}
++
++static int vk_eng_aniso_mode(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char* e = getenv("PS3RECOMP_VK_ANISO");
++        mode = (e && *e) ? atoi(e) : 0;
++        if (mode < 0) mode = 0;
++        if (mode > 16) mode = 16;
++    }
++    return mode;
++}
++
++/* A LOD bias within the device's maxSamplerLodBias. */
++static float vk_eng_clamp_bias(float b)
++{
++    static float lim = -1.0f;
++    if (lim < 0.0f) {
++        VkPhysicalDeviceProperties pr;
++        pvkGetPhysicalDeviceProperties(s_vk.phys, &pr);
++        lim = pr.limits.maxSamplerLodBias;
++    }
++    return b > lim ? lim : (b < -lim ? -lim : b);
++}
++
+ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+ {
+     u32 lo, hi;
+     memcpy(&lo, &d->min_lod, 4); memcpy(&hi, &d->max_lod, 4);
++    /* The bias in 1/256 steps, as the register holds it: 13 bits fit above
++     * the LODs' upper halves without colliding. */
++    const int bias = (int)(d->lod_bias * 256.0f + (d->lod_bias < 0 ? -0.5f : 0.5f));
+     const u64 key = (u64)d->min_linear | ((u64)d->mag_linear << 1) | ((u64)d->mip_linear << 2)
+                   | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
+                   | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
+-                  | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
+-    for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == key) return s_esamp[i].s;
++                  | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32)
++                  | ((u64)((u32)bias & 0x1FFFu) << 48);
++    const float aniso = s_vk.aniso_ok ? vk_eng_effective_aniso(d, vk_eng_aniso_mode(), s_vk.aniso_max) : 1.0f;
++    const u64 akey = (u64)(u32)aniso & 0x1Fu;   /* 1..16: the sampler's own key bits below */
++    for (u32 i = 0; i < s_esamp_count; i++)
++        if (s_esamp[i].key == key && s_esamp[i].aniso == akey) return s_esamp[i].s;
+     if (s_esamp_count >= VK_ENG_SAMP_CACHE) return s_vk.sampler;
+     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
+     if (max_lod < min_lod) max_lod = min_lod;
+@@ -4301,10 +4349,13 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+         .addressModeU = vk_gcm_wrap(d->wrap_s), .addressModeV = vk_gcm_wrap(d->wrap_t),
+         .addressModeW = vk_gcm_wrap(d->wrap_r),
+         .minLod = min_lod, .maxLod = max_lod,
++        .mipLodBias = vk_eng_clamp_bias(d->lod_bias),
++        .anisotropyEnable = aniso > 1.0f ? VK_TRUE : VK_FALSE, .maxAnisotropy = aniso,
+         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+     VkSampler smp;
+     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
+     s_esamp[s_esamp_count].key = key;
++    s_esamp[s_esamp_count].aniso = akey;
+     s_esamp[s_esamp_count++].s = smp;
+     return smp;
+ }
+@@ -4832,6 +4883,14 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+      * Vulkan; without it the test stays off, as before. */
+     want.depthBounds = have.depthBounds;
+     s_vk.depth_bounds_ok = have.depthBounds ? 1 : 0;
++    /* Anisotropic filtering (PS3RECOMP_VK_ANISO): optional, off unless asked. */
++    want.samplerAnisotropy = have.samplerAnisotropy;
++    s_vk.aniso_ok = have.samplerAnisotropy ? 1 : 0;
++    {
++        VkPhysicalDeviceProperties pr;
++        pvkGetPhysicalDeviceProperties(s_vk.phys, &pr);
++        s_vk.aniso_max = pr.limits.maxSamplerAnisotropy;
++    }
+     /* SET_ZMIN_MAX_CONTROL's depth clamp (rs->depth_clamp). Optional too;
+      * without it such draws are clipped, as before. */
+     want.depthClamp = have.depthClamp;
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index c3bba57a..a99bb3c2 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -59,6 +59,24 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+      }
+      s_writeback_small = -1; engine_down();
+  }
++ /* TEXTURE_FILTER LOD bias: signed 13 bits in 1/256 steps, passed on only
++  * with PS3RECOMP_ENG_LOD_BIAS=1. */
++ { rsx_be_sampler_desc d; memset(&d, 0, sizeof d);
++   const u32 f = (4u << 16) | (2u << 24) | 0x2000u | 0x1F33u;   /* -205/256, conv bit set */
++   s_lod_bias_on = 0; eng_decode_sampler(f, 0, 0x80078000u, &d);
++   T(d.lod_bias == 0.0f, "LOD bias dropped by default");
++   s_lod_bias_on = 1; eng_decode_sampler(f, 0, 0x80078000u, &d);
++   T(d.lod_bias < -0.80f && d.lod_bias > -0.81f, "LOD bias -0.80 decoded as signed 13 bits");
++   eng_decode_sampler((4u << 16) | 0x0100u, 0, 0x80078000u, &d);
++   T(d.lod_bias == 1.0f, "positive LOD bias decoded");
++   T(eng_lod_bias(0x1000u) == -16.0f && eng_lod_bias(0x0FFFu) > 15.99f, "bias range is -16 .. +16");
++   eng_decode_sampler(0, 0, 0x80078000u | (0u << 4), &d);
++   T(d.max_aniso == 1, "control0 anisotropy 0 is 1x");
++   eng_decode_sampler(0, 0, 0x80078000u | (3u << 4), &d);
++   T(d.max_aniso == 6, "control0 anisotropy 3 is 6x");
++   eng_decode_sampler(0, 0, 0x80078000u | (7u << 4), &d);
++   T(d.max_aniso == 16, "control0 anisotropy 7 is 16x");
++   s_lod_bias_on = -1; }
+  /* Full physical layouts and matching formats, without reinterpretation. */
+  const rsx_be_format f[]={RSX_BE_FMT_R8G8B8A8,RSX_BE_FMT_R16G16B16A16F,RSX_BE_FMT_R32G32B32A32F,RSX_BE_FMT_R32F};const u32 b[]={0xA5,0xBA,0xBB,0xBC},bp[]={4,8,16,4};for(unsigned i=0;i<4;i++){const u32 cf[4]={8,11,12,13};rsx_dsp_surface sf={.color_format=cf[i],.raster_type=1};eng_surface s={.w=128,.h=64,.fmt=f[i],.pitch=128*bp[i]};rsx_dsp_texture t={.format=b[i],.dimension=2,.width=128,.height=64,.mipmaps=1,.pitch=128*bp[i],.depth=1};T(eng_color_feedback_compatible(&s,&t,&sf),"compatible integer/float full physical layout");t.width=64;T(!eng_color_feedback_compatible(&s,&t,&sf),"logical width must not replace AA physical width");t.width=128;s.pitch=t.pitch=0;T(eng_color_feedback_compatible(&s,&t,&sf),"zero pitch means matching packed rows");s.pitch=t.pitch=128*bp[i]+64;T(eng_color_feedback_compatible(&s,&t,&sf),"matching padded pitch supported");}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}
+diff --git a/libs/video/tests/test_vulkan_sampler_bias.c b/libs/video/tests/test_vulkan_sampler_bias.c
+new file mode 100644
+index 00000000..7065e996
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_sampler_bias.c
+@@ -0,0 +1,126 @@
++/* Vulkan engine samplers honour the RSX LOD bias (PS3RECOMP_ENG_LOD_BIAS):
++ * an 8x8 texture whose three mip levels are solid red, green and blue, drawn
++ * minified into a 2x2 target (natural LOD 2), must come out blue with no
++ * bias and green with a bias of -1. MotorStorm: Pacific Rift asks for -0.8
++ * on most scene textures; dropped, the race looked soft. Also: two biases
++ * give two samplers. Needs a Vulkan device (lavapipe in CI); skips without
++ * one. Synthetic: no guest memory, no game data. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 uv : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.uv = i.a1; return o; }\n";
++static const char* PS =
++    "Texture2D    rsx_tex[16] : register(t0);\n"
++    "SamplerState rsx_samp[16] : register(s0);\n"
++    "struct VSOut { float4 pos : SV_Position; float4 uv : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 { return rsx_tex[0].Sample(rsx_samp[0], i.uv.xy); }\n";
++
++enum { W = 2, H = 2 };
++
++static u32 draw_and_read(u32 rt, u32 pipe, u32 tex, float bias)
++{
++    static float v[6 * 8];
++    static const float p[6][4] = { {-1,-1,0,1},{1,-1,1,1},{-1,1,0,0},{1,-1,1,1},{1,1,1,0},{-1,1,0,0} };
++    for (int i = 0; i < 6; i++) {
++        v[i * 8] = p[i][0]; v[i * 8 + 1] = p[i][1]; v[i * 8 + 2] = 0; v[i * 8 + 3] = 1;
++        v[i * 8 + 4] = p[i][2]; v[i * 8 + 5] = p[i][3]; v[i * 8 + 6] = 0; v[i * 8 + 7] = 0;
++    }
++    const float clear[4] = { 0, 0, 0, 1 };
++    vk_eng_clear_color(NULL, rt, clear);
++    vk_eng_bind_targets(NULL, &rt, 1, 0);
++    vk_eng_bind_pipeline(NULL, pipe);
++    u32 t[RSX_BE_MAX_TEXTURES] = {0};
++    rsx_be_sampler_desc smp[RSX_BE_MAX_TEXTURES];
++    memset(smp, 0, sizeof smp);
++    t[0] = tex;
++    smp[0].min_linear = 0; smp[0].mag_linear = 0; smp[0].mip_present = 1; smp[0].mip_linear = 0;
++    smp[0].wrap_s = smp[0].wrap_t = smp[0].wrap_r = 3;   /* clamp */
++    smp[0].min_lod = 0; smp[0].max_lod = 15; smp[0].lod_bias = bias;
++    vk_eng_bind_textures(NULL, t, smp, 1u);
++    vk_eng_set_viewport(NULL, 0, 0, W, H);
++    vk_eng_set_scissor(NULL, 0, 0, W, H);
++    vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
++    vk_eng_submit_and_wait(NULL, 0);
++    u8 out[W * H * 4];
++    vk_eng_readback(NULL, rt, 0, 0, W, H, out, W * 4);
++    return ((u32)out[0] << 16) | ((u32)out[1] << 8) | out[2];
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "sampler bias synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    CHECK(s_vk.eng_active && s_g.on, "engine and guest programs available");
++    if (!s_vk.eng_active || !s_g.on) { rsx_vulkan_backend_shutdown(); return 1; }
++    const u32 rt = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
++    rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
++    lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    const u32 tex = vk_eng_texture_create(NULL, RSX_BE_FMT_R8G8B8A8, 8, 8, 3, 1, 0xAAE4u, 0x85u);
++    CHECK(rt && pipe && tex, "target, pipeline, 8x8 texture with three levels");
++    static const u8 col[3][4] = { {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255} };
++    for (u32 m = 0; m < 3; m++) {
++        const u32 s = 8u >> m;
++        u8 px[8 * 8 * 4];
++        for (u32 i = 0; i < s * s; i++) memcpy(px + i * 4, col[m], 4);
++        vk_eng_texture_upload(NULL, tex, 0, m, s, s, px, s * 4, s);
++    }
++    if (rt && pipe && tex) {
++        const u32 none = draw_and_read(rt, pipe, tex, 0.0f);
++        const u32 sharper = draw_and_read(rt, pipe, tex, -1.0f);
++        char name[96];
++        snprintf(name, sizeof name, "no bias samples level 2 (blue), got %06X", none);
++        CHECK(none == 0x0000FF, name);
++        snprintf(name, sizeof name, "bias -1 samples level 1 (green), got %06X", sharper);
++        CHECK(sharper == 0x00FF00, name);
++    }
++    rsx_be_sampler_desc a, b;
++    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
++    a.mip_present = b.mip_present = 1; a.max_lod = b.max_lod = 15; b.lod_bias = -0.8f;
++    CHECK(vk_eng_sampler(&a) != vk_eng_sampler(&b), "a different bias is a different sampler");
++    CHECK(vk_eng_clamp_bias(1e6f) > 0.0f && vk_eng_clamp_bias(1e6f) < 1e6f, "bias clamped to the device limit");
++    /* Anisotropy (PS3RECOMP_VK_ANISO): off unless asked; 1 = the title's own
++     * request; N = at least N on mipmapped textures; capped by the device. */
++    {
++        rsx_be_sampler_desc m; memset(&m, 0, sizeof m);
++        m.mip_present = 1; m.max_aniso = 2;
++        rsx_be_sampler_desc nm = m; nm.mip_present = 0;
++        CHECK(vk_eng_effective_aniso(&m, 0, 16.0f) == 1.0f, "anisotropy off by default");
++        CHECK(vk_eng_effective_aniso(&m, 1, 16.0f) == 2.0f, "mode 1 honours the title's 2x");
++        CHECK(vk_eng_effective_aniso(&m, 16, 16.0f) == 16.0f, "mode 16 forces 16x on a mipmapped texture");
++        CHECK(vk_eng_effective_aniso(&nm, 16, 16.0f) == 2.0f, "mode 16 leaves a texture without mips at its request");
++        CHECK(vk_eng_effective_aniso(&m, 16, 8.0f) == 8.0f, "capped at the device limit");
++        rsx_be_sampler_desc z = m; z.max_aniso = 0;
++        CHECK(vk_eng_effective_aniso(&z, 1, 16.0f) == 1.0f, "undecoded request counts as 1x");
++    }
++    if (tex) vk_eng_release(NULL, tex);
++    if (rt) vk_eng_release(NULL, rt);
++    if (pipe) vk_eng_pipeline_release(NULL, pipe);
++    rsx_vulkan_backend_shutdown();
++    printf("vulkan sampler bias checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

@@ -904,3 +904,49 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
     particle pass), display mean (0.40, 0.38, 0.29), no resync.
   - Next, from the user: textures look blurry / low detail with missing detail everywhere (loop objective). Also
     planned: higher resolutions (ROADMAP.md).
+- **Texture quality, loop iteration 1 (2026-11-29): the LOD bias was dropped.**
+  - Survey of the scene passes' guest textures (`runs/race-chain-defaults18-Ufn0v6XS/chain.txt`): most mipmapped
+    textures request a **LOD bias of −0.80** (TEXTURE_FILTER bits 0–12, signed, 1/256), min filter
+    LINEAR_MIPMAP_NEAREST, LOD 0–15. Anisotropy is 1× for nearly all; two draws ask for 2×.
+  - `eng_decode_sampler` ignored the bias, so every such texture sampled about 0.8 levels too coarse (≈1.7× softer).
+  - **Opt-in `PS3RECOMP_ENG_LOD_BIAS=1`:** the engine decodes it into the new `rsx_be_sampler_desc.lod_bias`, and
+    the Vulkan sampler sets `mipLodBias`, clamped to `maxSamplerLodBias`; the bias is part of the sampler cache key.
+  - Tests:
+    - `test_color_feedback_engine.c` 70 checks: the decode is signed, off by default, range ±16.
+    - New GPU test `test_vulkan_sampler_bias.c` (6 checks): an 8×8 texture with red/green/blue mips drawn into
+      2×2 gives level 2 without bias and level 1 with −1; a mutation is caught.
+    - The 3D and present GPU tests and all CPU suites pass.
+  - Capture `runs/race-chain-lodbias-wCjfvwa3`: whole-frame mean |Laplacian| 11.2 vs 7.9 and resolve 19.0 vs 12.8
+    against `defaults18`, but **the frames differ** (a side camera on the bike in the bias run), so this is
+    indicative only. Visually, sand and bike detail are crisper. Brightness is normal, with no resync.
+  - Awaiting the user's on-screen judgement. Anisotropic filtering (control0 bits 4–6) is still not decoded and is a
+    separate, smaller step.
+- **Texture quality, iteration 2 (2026-11-29): the user says the ground still looks the worst after the LOD bias.**
+  - Terrain shader `fp 2FF44DEB73D5526A` (54 draws, 4× 1024² DXT1 layers + 2 normal maps): tiling constants are
+    plausible (base 0.5, detail ×2), and the 1×1 texture on unit 4 is plain white (not a missing mask).
+  - The game samples with min filter LINEAR_MIPMAP_NEAREST and no anisotropy, so at grazing angles a single coarse
+    mip smears.
+  - Added:
+    - the engine decodes the title's anisotropy (control0 bits 4–6 → 1/2/4/6/8/10/12/16, `max_aniso`);
+    - the Vulkan device enables `samplerAnisotropy`;
+    - `PS3RECOMP_VK_ANISO` (unset = off; 1 = the title's own request; N = at least N on mipmapped textures, capped
+      at the device limit; pure helper `vk_eng_effective_aniso`).
+  - Tests: CPU 73 and sampler GPU test 12 (also with `PS3RECOMP_VK_ANISO=16`); the other suites pass.
+  - Capture `runs/race-chain-aniso-Azg69LSH` (bias + 16×): no side effects (no resync, normal brightness). The ground
+    comparison is inconclusive because the frame is a moving side camera with motion blur; headless captures do not
+    control the camera. The user's on-screen judgement is needed.
+  - Remaining softness is partly inherent: native 720p (the race at 1265×711) scaled to the window. Higher
+    resolution is on the roadmap.
+- **Patch 0019 exported, runner defaults on (2026-11-29).** `patches/ps3recomp-0019-texture-lod-bias-anisotropy.patch`
+  (engine LOD-bias and anisotropy decode, Vulkan `mipLodBias`/anisotropy with the device feature, CPU and GPU tests)
+  applies cleanly on HEAD + 0013–0018. In the clean tree: feedback test 57/57, sampler GPU test 12/12, 3D test 10/10,
+  draw engine passes. `port/main.cpp` sets `PS3RECOMP_ENG_LOD_BIAS=1` and `PS3RECOMP_VK_ANISO=16` unless they are set.
+  Defaults-only capture `runs/race-chain-defaults19-wUJX1vCG`: normal brightness, no resync (these switches leave no
+  trace in captured shaders, so this checks only that the defaults run cleanly). The user confirmed on screen: "it
+  looks better", but the ground still looks low-resolution.
+- **Loading time, first measurement (same run, about 70 s into the race loading screen):** the process is mostly
+  **idle**. The busiest thread is at 19 % of a core and the whole process at about 27 %. Thread states over 5×1 s
+  samples: ~23 threads in `futex_wait`, **~18 in `hrtimer_nanosleep`** (timed sleeps), a few in poll; almost none
+  running. Hypothesis: sleep-polling waits (SPU/PPU work queues or the title's timer waits) add latency per loading
+  step. `perf` cannot attach to a running game (yama `ptrace_scope` = 1); next, the game is launched as a child of a
+  gdb stack sampler to see which code sleeps.
