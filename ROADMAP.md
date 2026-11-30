@@ -42,5 +42,6 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Race frame rate ~3 → 14–21 fps: draw batching on, SPU overlay scan pre-filter (0025), render-pass merging (0026).
 - Race frame rate → ~27 fps: FIFO walker woken on put stores, fragment-program scan memo (0027), scene depth read as colour on the GPU (0028).
 - Opt-in, ~28 fps together: vertex range remap (0029, `PS3RECOMP_VTX_RANGE_REMAP=1`) and colour copies inside the draw batch (0030, `PS3RECOMP_VK_BATCH_COLOR_COPY=1`).
+- Opt-in asynchronous batch flushes (0031, `PS3RECOMP_VK_ASYNC_FLUSH=1`): with 0029 and 0030, ~31 fps racing headless.
 
 Online play is out of scope: the port runs offline.

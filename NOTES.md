@@ -1385,3 +1385,30 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - (b) Fetch vertices straight into the batch ring, saving one copy.
   - (c) Decode the changing textures on the GPU, or only their changed part.
   - (d) A separate GPU-submission thread.
+
+### Performance iteration 11 (2026-11-29): asynchronous batch flushes
+
+- **Opt-in `PS3RECOMP_VK_ASYNC_FLUSH=1`** (`rsx_vulkan_backend.c`, `s_af`, `vk_af_submit_swap`, `vk_af_drain`,
+  `vk_begin_batch`):
+  - A full draw batch is submitted without waiting. A second command buffer, fence, ring set and descriptor
+    pool take over, and a flush waits only when the set it switches to is still busy.
+  - Synchronous paths drain first, keeping their old guarantee: `vk_begin` (readbacks, uploads, waiting copies),
+    the image and buffer destroy helpers, the engine's `submit_and_wait`, and the present.
+  - The six batched recorders use `vk_begin_batch`, which does not drain.
+  - GPU ordering is unchanged: each batch starts with a full barrier, which orders it after earlier submissions
+    on the queue.
+- **GPU test** `libs/video/tests/test_vulkan_async_flush.c`: 5 checks, with `VK_DRAW_BATCH_MAX=4`, about 20 async
+  flushes.
+  - 48 strips over alternating targets keep their colours.
+  - A readback right after sees everything.
+  - Releasing a target an in-flight batch drew into drains first; the other target is intact.
+  - The rp merge, batched copy, depth-as-colour and res-scale GPU tests pass.
+- **Result** (`runs/race-chain-asyncflush-revT4zwc`):
+  - **Racing 29.6 fps** (20–40 s mean; defaults 27.2); intro 50–54 fps.
+  - The picture is correct; no errors.
+- **All three opt-ins together** (`runs/race-chain-combo3-EXdpAwRz`, `PS3RECOMP_VK_ASYNC_FLUSH=1
+  PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1`):
+  - **Racing 31.0 fps** mean (20–40 s), lowest sample 27.0; intro 51–55 fps.
+  - The picture is correct; no errors.
+  - **Stage A's goal (≥ 30 fps racing, headless) is reached on average.**
+  - Proposed as runner defaults after the user's on-screen check.

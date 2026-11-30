@@ -1,0 +1,416 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 59d7ff4d..223d54f9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1107,6 +1107,35 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_batch_copy PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            # Asynchronous batch flushes (PS3RECOMP_VK_ASYNC_FLUSH).
++            add_executable(test_vulkan_async_flush
++                libs/video/tests/test_vulkan_async_flush.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_async_flush.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_async_flush PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_async_flush PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_async_flush PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_async_flush PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_async_flush PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1132,6 +1161,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_rp_merge PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_async_flush PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_async_flush PROPERTIES LINKER_LANGUAGE CXX)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_batch_copy PRIVATE
+                     glslang::glslang-default-resource-limits)
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index e53ebd92..b6b2f7c4 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -514,6 +514,7 @@ static double vk_now_seconds(void);
+  * all earlier work has completed. */
+ static u32 s_eb_pending;
+ static void vk_eng_flush(void);
++static void vk_af_drain(void);   /* PS3RECOMP_VK_ASYNC_FLUSH: wait for the batch in flight */
+ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
+@@ -524,6 +525,7 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
+ static void vk_destroy_image(vk_image* im)
+ {
+     if (s_eb_pending) vk_eng_flush();
++    vk_af_drain();
+     /* Never under a present's copy that may still read it. */
+     if (im->img) vk_present_wait_gpu();
+     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+@@ -587,6 +589,7 @@ static int vk_create_device_buffer(vk_buffer* b, VkDeviceSize size, VkBufferUsag
+ static void vk_destroy_buffer(vk_buffer* b)
+ {
+     if (s_eb_pending) vk_eng_flush();
++    vk_af_drain();
+     if (b->ptr) pvkUnmapMemory(s_vk.device, b->mem);
+     if (b->buf) pvkDestroyBuffer(s_vk.device, b->buf, NULL);
+     if (b->mem) pvkFreeMemory(s_vk.device, b->mem, NULL);
+@@ -672,9 +675,21 @@ static void vk_cmd_after_everything(VkCommandBuffer cb)
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+ }
+ 
++/* A new batch's command buffer, from a batched recorder (nothing pending).
++ * Unlike vk_begin it does not wait for a batch still in flight. */
++static int vk_begin_batch(void);
++
+ static int vk_begin(void)
+ {
+     if (s_eb_pending) vk_eng_flush();
++    /* Synchronous paths (readbacks, uploads, copies that wait) keep their
++     * old guarantee: nothing submitted before is still running. */
++    vk_af_drain();
++    return vk_begin_batch();
++}
++
++static int vk_begin_batch(void)
++{
+     s_rpm.open = 0;   /* a reset command buffer has no pass open */
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+@@ -2804,6 +2819,7 @@ static void vk_eng_submit_and_wait(void* user, u32 reason)
+ {
+     (void)user; (void)reason;      /* every other submission has already completed */
+     if (s_eb_pending) vk_eng_flush();
++    vk_af_drain();                 /* ... including an asynchronous batch flush */
+ }
+ 
+ /* ---- resolution scale (PS3RECOMP_RES_SCALE) -------------------------------
+@@ -2993,7 +3009,7 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o) return;
+     const int batched = vk_eb_active();
+-    if (batched ? (!s_eb_pending && vk_begin()) : vk_begin()) return;
++    if (batched ? (!s_eb_pending && vk_begin_batch()) : vk_begin()) return;
+     VkClearColorValue v;
+     memcpy(v.float32, rgba, sizeof v.float32);
+     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+@@ -3013,7 +3029,7 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+     if (flags & RSX_BE_CLEAR_STENCIL) aspect |= s_vk.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT;
+     if (!o || !aspect) return;
+     const int batched = vk_eb_active();
+-    if (batched ? (!s_eb_pending && vk_begin()) : vk_begin()) return;
++    if (batched ? (!s_eb_pending && vk_begin_batch()) : vk_begin()) return;
+     VkClearDepthStencilValue d = { depth_value, stencil };
+     VkImageSubresourceRange r = { aspect, 0, 1, 0, 1 };
+     vk_barrier_image(o->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3345,6 +3361,7 @@ static void vk_eng_present(void* user, u32 surface)
+         return;
+     }
+     if (s_eb_pending) vk_eng_flush();   /* the present records on its own buffer */
++    vk_af_drain();                      /* and reads what the batches drew */
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     pthread_mutex_lock(&s_vk.present_mu);
+     VkCommandBuffer cb = vk_present_record_begin();
+@@ -3656,7 +3673,7 @@ static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h
+     if (batch_copy < 0) { const char* e = getenv("PS3RECOMP_VK_BATCH_COLOR_COPY"); batch_copy = e && *e && atoi(e) != 0; }
+     const int batched = batch_copy && vk_eb_active();
+     if (batched) {
+-        if (!s_eb_pending && vk_begin()) { vk_eng_release(user, hd); return 0; }
++        if (!s_eb_pending && vk_begin_batch()) { vk_eng_release(user, hd); return 0; }
+         vk_cmd_after_everything(s_vk.cmd);
+     } else if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -3759,7 +3776,7 @@ static u32 vk_eng_depth_copy(void* user, u32 depth, u32 w, u32 h, int keep_copy)
+     }
+     vk_buffer st = s_snap_st;
+     const int batch = vk_eb_active();
+-    int rc = (batch && s_eb_pending) ? 0 : vk_begin();
++    int rc = (batch && s_eb_pending) ? 0 : batch ? vk_begin_batch() : vk_begin();
+     if (!rc && batch) vk_cmd_after_everything(s_vk.cmd);
+     if (!rc) {
+         vk_barrier_image(z->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
+@@ -4637,6 +4654,87 @@ static struct {
+     unsigned long long draws, flushes;
+ } s_eb = { .on = -1 };
+ 
++/* Opt-in PS3RECOMP_VK_ASYNC_FLUSH=1 (with VK_DRAW_BATCH=1): a full draw batch
++ * is submitted without waiting for the GPU. A second command buffer, fence,
++ * set of rings and descriptor pool take over while it runs; a flush waits
++ * only when the set it switches to is still busy (two flushes back). Every
++ * synchronous path keeps its guarantee by draining first: vk_begin (readbacks,
++ * uploads, waits), the image and buffer destroy helpers, the engine's
++ * submit_and_wait and the present. GPU order needs nothing new: the barrier
++ * each batch starts with orders it after all earlier submissions on the queue. */
++static struct {
++    int             on;                   /* -1 undecided, 0 off, 1 on */
++    VkCommandBuffer cmd;                  /* the pair not in s_vk.cmd / s_vk.fence */
++    VkFence         fence;
++    int             busy;                 /* that pair is submitted and not yet waited for */
++    vk_buffer       vb, ib, ub, sb;       /* the ring set not in s_eb */
++    VkDescriptorPool pool;
++    unsigned long long async_flushes, waits;
++} s_af = { .on = -1 };
++
++static void vk_af_drain(void)
++{
++    if (s_af.on != 1 || !s_af.busy) return;
++    pvkWaitForFences(s_vk.device, 1, &s_af.fence, VK_TRUE, UINT64_MAX);
++    s_af.busy = 0;
++}
++
++/* Called from vk_eb_on once batching is on. 0 leaves async off. */
++static int vk_af_setup(const VkDescriptorPoolCreateInfo* pci)
++{
++    const char* e = getenv("PS3RECOMP_VK_ASYNC_FLUSH");
++    s_af.on = 0;
++    if (!(e && *e && atoi(e) != 0)) return 0;
++    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++                                        .commandPool = s_vk.pool,
++                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++                                        .commandBufferCount = 1 };
++    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++    if (pvkAllocateCommandBuffers(s_vk.device, &cai, &s_af.cmd) != VK_SUCCESS ||
++        pvkCreateFence(s_vk.device, &fci, NULL, &s_af.fence) != VK_SUCCESS ||
++        vk_create_host_buffer(&s_af.vb, VK_EB_VB_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !s_af.vb.coherent ||
++        vk_create_host_buffer(&s_af.ib, VK_EB_IB_BYTES, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_af.ib.coherent ||
++        vk_create_host_buffer(&s_af.ub, VK_EB_UB_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_af.ub.coherent ||
++        vk_create_host_buffer(&s_af.sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !s_af.sb.coherent ||
++        pvkCreateDescriptorPool(s_vk.device, pci, NULL, &s_af.pool) != VK_SUCCESS) {
++        VK_LOG("async batch flush: could not create the second set, staying synchronous\n");
++        return 0;   /* what was created is freed with the batch rings at shutdown */
++    }
++    s_af.on = 1;
++    VK_LOG("async batch flush: on (two batches in flight at most)\n");
++    return 1;
++}
++
++/* Submit the current batch without waiting and switch to the other set. */
++static void vk_af_submit_swap(void)
++{
++    vk_rp_close();
++    if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) { VK_LOG("async flush: vkEndCommandBuffer failed\n"); return; }
++    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                        .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
++    pvkResetFences(s_vk.device, 1, &s_vk.fence);
++    if (vk_queue_submit(&si, s_vk.fence) != VK_SUCCESS) {
++        VK_LOG("async flush: vkQueueSubmit failed\n");
++        return;
++    }
++    s_af.async_flushes++;
++    const int other_busy = s_af.busy;
++    /* The pair just submitted becomes "the other"; the other becomes current. */
++    VkCommandBuffer c = s_vk.cmd; s_vk.cmd = s_af.cmd; s_af.cmd = c;
++    VkFence f = s_vk.fence; s_vk.fence = s_af.fence; s_af.fence = f;
++    s_af.busy = 1;
++    if (other_busy) {   /* the set we switch to still runs: wait before reusing it */
++        pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
++        s_af.waits++;
++    }
++    vk_buffer t;
++    t = s_eb.vb; s_eb.vb = s_af.vb; s_af.vb = t;
++    t = s_eb.ib; s_eb.ib = s_af.ib; s_af.ib = t;
++    t = s_eb.ub; s_eb.ub = s_af.ub; s_af.ub = t;
++    t = s_eb.sb; s_eb.sb = s_af.sb; s_af.sb = t;
++    VkDescriptorPool dp = s_eb.pool; s_eb.pool = s_af.pool; s_af.pool = dp;
++}
++
+ static int vk_eb_on(void)
+ {
+     if (s_eb.on >= 0) return s_eb.on;
+@@ -4666,6 +4764,7 @@ static int vk_eb_on(void)
+     }
+     VK_LOG("draw batching: on (up to %u draws per submission)\n", s_eb.max_draws);
+     s_eb.on = 1;
++    vk_af_setup(&pci);
+     return 1;
+ }
+ 
+@@ -4674,6 +4773,15 @@ static int vk_eb_on(void)
+ static void vk_eb_release(void)
+ {
+     if (s_eb_pending) vk_eng_flush();
++    vk_af_drain();
++    vk_destroy_buffer(&s_af.vb);
++    vk_destroy_buffer(&s_af.ib);
++    vk_destroy_buffer(&s_af.ub);
++    vk_destroy_buffer(&s_af.sb);
++    if (s_af.pool) pvkDestroyDescriptorPool(s_vk.device, s_af.pool, NULL);
++    if (s_af.fence) pvkDestroyFence(s_vk.device, s_af.fence, NULL);
++    memset(&s_af, 0, sizeof s_af);
++    s_af.on = -1;
+     vk_destroy_buffer(&s_eb.vb);
+     vk_destroy_buffer(&s_eb.ib);
+     vk_destroy_buffer(&s_eb.ub);
+@@ -4708,7 +4816,7 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
+     }
+     for (u32 y = 0; y < rows; y++)
+         memcpy((u8*)s_eb.sb.ptr + off + (size_t)y * tight, (const u8*)src + (size_t)y * row_bytes, tight);
+-    if (!s_eb_pending && vk_begin()) return -1;
++    if (!s_eb_pending && vk_begin_batch()) return -1;
+     vk_cmd_after_everything(s_vk.cmd);
+     region->bufferOffset = off;
+     pvkCmdCopyBufferToImage(s_vk.cmd, s_eb.sb.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, region);
+@@ -4721,7 +4829,8 @@ static void vk_eng_flush(void)
+ {
+     if (!s_eb_pending) return;
+     s_eb_pending = 0;               /* first: the submit below must not re-enter */
+-    vk_submit_and_wait();
++    if (s_af.on == 1) vk_af_submit_swap();
++    else vk_submit_and_wait();
+     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
+     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
+     if ((++s_eb.flushes & 0x3FFFu) == 0)
+@@ -4881,7 +4990,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
+         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
+         vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
+-        if (!s_eb_pending && vk_begin()) return;
++        if (!s_eb_pending && vk_begin_batch()) return;
+         /* Continue the open pass (PS3RECOMP_VK_RP_MERGE) unless this draw
+          * samples one of its own targets. */
+         if (vk_rp_merge_on() && s_rpm.open && s_rpm.rp == rp && s_rpm.fb == fb) {
+diff --git a/libs/video/tests/test_vulkan_async_flush.c b/libs/video/tests/test_vulkan_async_flush.c
+new file mode 100644
+index 00000000..7825175c
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_async_flush.c
+@@ -0,0 +1,116 @@
++/* Vulkan asynchronous batch flush (PS3RECOMP_VK_ASYNC_FLUSH=1 with
++ * VK_DRAW_BATCH=1, here VK_DRAW_BATCH_MAX=4 so flushes are frequent):
++ *  - flushes are submitted without waiting (counted), and 48 draws into
++ *    separate strips, spread over ~12 batches whose rings and descriptor
++ *    pools are reused while others run, all land with the right colour;
++ *  - a readback after an asynchronous flush sees everything drawn before it;
++ *  - releasing a target an in-flight batch drew into waits first (no crash),
++ *    and the remaining target is intact.
++ * Needs a Vulkan device (lavapipe in CI); skips without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, ...) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++static const char* PS =
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 { return i.col; }\n";
++
++enum { STRIPS = 48, W = STRIPS * 2, H = 8 };
++
++static void quad(float* v, float r, float g, float b)
++{
++    static const float p[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++    for (int i = 0; i < 6; i++) {
++        float* o = v + i * 8;
++        o[0] = p[i][0]; o[1] = p[i][1]; o[2] = 0; o[3] = 1; o[4] = r; o[5] = g; o[6] = b; o[7] = 1;
++    }
++}
++static u8 strip_r(u32 i) { return (u8)((i * 37u) & 255u); }
++static u8 strip_g(u32 i) { return (u8)((i * 91u + 13u) & 255u); }
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    setenv("VK_DRAW_BATCH", "1", 1);
++    setenv("VK_DRAW_BATCH_MAX", "4", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    setenv("PS3RECOMP_VK_ASYNC_FLUSH", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "async flush synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    const u32 a = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    const u32 b = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs); rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp); lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    CHECK(a && b && pipe && vk_eb_on() && s_af.on == 1, "targets, pipeline, batching and async flush on");
++    if (!(a && b && pipe && s_af.on == 1)) { printf("async flush checks=%d failures=%d\n", checks, failures); return 1; }
++
++    const float black[4] = { 0, 0, 0, 1 };
++    static float v[STRIPS][48];
++    static u8 out[W * H * 4];
++    vk_eng_clear_color(NULL, a, black);
++    vk_eng_clear_color(NULL, b, black);
++    const unsigned long long af0 = s_af.async_flushes;
++    vk_eng_bind_pipeline(NULL, pipe);
++    vk_eng_set_scissor(NULL, 0, 0, W, H);
++    for (u32 i = 0; i < STRIPS; i++) {
++        quad(v[i], strip_r(i) / 255.0f, strip_g(i) / 255.0f, 1.0f);
++        const u32 t = (i & 1u) ? b : a;     /* alternate targets: a new pass each draw */
++        vk_eng_bind_targets(NULL, &t, 1, 0);
++        vk_eng_set_viewport(NULL, (float)(i * 2u), 0, 2, H);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v[i], 6, 32, NULL, 0);
++    }
++    CHECK(s_af.async_flushes - af0 >= 8, "flushes went out without waiting (%llu)", s_af.async_flushes - af0);
++
++    /* Readback right after: sees every strip. */
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    int ok = 1;
++    for (u32 i = 0; i < STRIPS; i += 2)
++        for (u32 y = 0; y < H; y++)
++            for (u32 x = i * 2u; x < i * 2u + 2u; x++) {
++                const u8* q = out + (y * W + x) * 4;
++                ok &= q[0] == strip_r(i) && q[1] == strip_g(i) && q[2] == 255;
++            }
++    CHECK(ok, "every strip of target A has its own colour after the async batches");
++
++    /* B drawn in batches that may still run; releasing it must wait. */
++    for (u32 i = 1; i < STRIPS; i += 2) {
++        vk_eng_bind_targets(NULL, &b, 1, 0);
++        vk_eng_set_viewport(NULL, (float)(i * 2u), 0, 2, H);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v[i], 6, 32, NULL, 0);
++    }
++    vk_eng_color_target_release(NULL, b);
++    CHECK(!s_af.busy, "releasing a target drained the batch in flight");
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    ok = 1;
++    for (u32 i = 0; i < STRIPS; i += 2) {
++        const u8* q = out + (i * 2u) * 4;
++        ok &= q[0] == strip_r(i) && q[1] == strip_g(i);
++    }
++    CHECK(ok, "target A is intact after B's release");
++
++    printf("async flush checks=%d failures=%d (%llu async flushes, %llu waits)\n",
++           checks, failures, s_af.async_flushes, s_af.waits);
++    return failures ? 1 : 0;
++}
