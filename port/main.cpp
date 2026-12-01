@@ -39,6 +39,9 @@
 #include "win32_compat.h"
 
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
+#include "mspr_pacing.h"     /* stage B frame-pacing experiment (opt-in) */
+#include "vblank_clock.h"     /* PS3RECOMP_VBLANK_EXACT (default on) */
+#include <chrono>
 
 #include <atomic>
 #include <stdint.h>
@@ -222,7 +225,19 @@ static DWORD WINAPI frame_clock(LPVOID)
         ULONGLONG now = GetTickCount64();
 
         int fired = 0;
-        while ((long long)(now - next_tick) >= 0 && fired < 240) {
+        /* PS3RECOMP_VBLANK_EXACT=1: 59.94 Hz on a nanosecond clock (vblank_clock.h)
+         * instead of 16 ms steps (62.5 Hz). */
+        static int s_exact = -1;
+        if (s_exact < 0) { const char* e = getenv("PS3RECOMP_VBLANK_EXACT"); s_exact = e && *e && atoi(e) != 0;
+                           if (s_exact) fprintf(stderr, "[frame clock] exact 59.94 Hz vblank\n"); }
+        static vblank_clock s_vc;
+        const unsigned exact_due = s_exact ? vblank_clock_due(&s_vc, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count(), 240u) : 0u;
+        while (s_exact ? fired < (int)exact_due : ((long long)(now - next_tick) >= 0 && fired < 240)) {
+            { static long s_vbt = -1;   /* PS3RECOMP_MSPR_VBLANK_TARGET, see mspr_pacing.h */
+              if (s_vbt < 0) { const char* e = getenv("PS3RECOMP_MSPR_VBLANK_TARGET");
+                               s_vbt = e ? strtol(e, NULL, 0) : 0; if (s_vbt < 0) s_vbt = 0; }
+              if (s_vbt) mspr_force_vblank_target(vm_base, (uint32_t)s_vbt); }
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining any further. The flip
@@ -241,7 +256,7 @@ static DWORD WINAPI frame_clock(LPVOID)
             next_tick += 16;             /* ~60 Hz */
             fired++;
         }
-        if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+        if (!s_exact && fired >= 240) next_tick = now;   /* fell too far behind -- resync */
         if (auto poll = port_extension()->frame_poll) poll();
 
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
@@ -620,6 +635,27 @@ int main(int argc, char** argv)
 #else
         setenv("PS3RECOMP_VK_DEPTH_AS_COLOR", "1", 0);
 #endif
+    }
+    /* Frame pacing as on the console (NOTES.md, stage C iteration 4). The game
+     * holds each frame with an RSX SEMAPHORE_ACQUIRE that its vblank handler
+     * releases after two vblanks, and races step a fixed 1/30 s a frame.
+     * Without these the race clock followed the frame rate (7 % fast at 34 fps,
+     * 9 % slow at 29). Each can be turned off with =0. */
+    {
+        static const char* const pacing[][2] = {
+            { "GCM_SEMA_ACQUIRE", "1" },            /* the GPU waits at the game's semaphore */
+            { "GCM_SEMA_ACQUIRE_MS", "100" },       /* ... at most 100 ms per acquire */
+            { "PS3RECOMP_GCM_VBLANK_EACH", "1" },   /* one handler call per vblank tick */
+            { "PS3RECOMP_VBLANK_EXACT", "1" },      /* 59.94 Hz, not 62.5 */
+        };
+        for (const auto& kv : pacing)
+            if (!getenv(kv[0])) {
+#ifdef _WIN32
+                _putenv_s(kv[0], kv[1]);
+#else
+                setenv(kv[0], kv[1], 0);
+#endif
+            }
     }
 
     /* Build extensions (port_extension.h): null unless one is registered. */

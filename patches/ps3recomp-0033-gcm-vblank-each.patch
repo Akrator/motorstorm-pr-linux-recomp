@@ -1,0 +1,155 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 4929d89c..dc9b50da 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -279,6 +279,16 @@ static int gcm_flipcb_on_tick_only(void)
+     return v;
+ }
+ 
++#include "gcm_vblank_each.h"
++/* Vblank ticks not yet delivered as handler calls (PS3RECOMP_GCM_VBLANK_EACH). */
++static unsigned s_vblank_owed;
++static int gcm_vblank_each_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_GCM_VBLANK_EACH"); on = e && *e && atoi(e) != 0;
++                  if (on) fprintf(stderr, "[cellGcmSys] vblank: one handler call per tick\n"); }
++    return on;
++}
+ static u32 s_vblank_handler_opd   = 0;
+ static u32 s_user_handler_opd     = 0;
+ static u32 s_second_v_handler_opd = 0;
+@@ -849,6 +859,7 @@ u32 cellGcmGetFlipStatus(void)
+ #ifdef _WIN32
+ #include <windows.h>
+ static volatile LONG s_gcm_pending = 0;    /* bit0 = vblank, bit1 = flip */
++
+ /* Wakes one guest thread blocked in a semaphore wait, which then pumps (see
+  * ppu_gcm_wait_pump). Auto-reset; NULL until the first such wait. */
+ static HANDLE s_gcm_pump_ev = NULL;
+@@ -919,6 +930,7 @@ static u32 s_fifo_getoff;   /* tentative: defined below */
+ void cellGcm_request_tick(void)
+ {
+     s_vblank_count++;
++    __atomic_fetch_add(&s_vblank_owed, 1u, __ATOMIC_RELAXED);
+     if (gcm_flip_adaptive()) { GCM_PENDING_SET(1); gcm_flip_adaptive_poll(); return; }
+     /* GCM_FLIP_NEEDS_FIFO=1: only mark a flip pending once the walker has
+      * actually consumed up to `put`.
+@@ -1009,6 +1021,7 @@ static void gcm_intr_main(void* unused)
+ #endif
+ }
+ 
++unsigned long long ps3_ms_now(void);
+ void ppu_gcm_pump(void)
+ {
+     /* Every HLE call and timer sleep pumps, tens of thousands of times a
+@@ -1034,10 +1047,34 @@ void ppu_gcm_pump(void)
+                if ((calls % 20000) == 0)
+                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
+                            calls, nv, nf, s_vblank_count, 10); } }
+-    if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
+-        ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
+-        g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
+-                           0, 0, 0, 0, 0, 0, 0);
++    /* PS3RECOMP_GCM_RATE_STATS=1: per second over 2 s windows, vblank ticks
++     * counted, vblank handler calls delivered (several ticks between two
++     * pumps coalesce into one call), flips requested and completions
++     * delivered. Diagnostic only. */
++    { static int on = -1; static unsigned long long t0; static u32 v0, rq0; static unsigned dv, df;
++      if (on < 0) { const char* e = getenv("PS3RECOMP_GCM_RATE_STATS"); on = e && *e && atoi(e) != 0; }
++      if (on) {
++          if (p & 1) dv += gcm_vblank_calls(__atomic_load_n(&s_vblank_owed, __ATOMIC_RELAXED), gcm_vblank_each_on());
++          if (p & 2) df++;
++          const unsigned long long now = ps3_ms_now();
++          if (!t0) { t0 = now; v0 = s_vblank_count; rq0 = s_flip_request_count; dv = df = 0; }
++          else if (now - t0 >= 2000) {
++              const double sec = (now - t0) / 1000.0;
++              fprintf(stderr, "[gcm rate] per s: vblank ticks %.1f, handler calls %.1f, flips requested %.1f, "
++                      "flip completions %.1f\n", (s_vblank_count - v0) / sec, dv / sec,
++                      (s_flip_request_count - rq0) / sec, df / sec);
++              t0 = now; v0 = s_vblank_count; rq0 = s_flip_request_count; dv = df = 0;
++          }
++      } }
++    if (p & 1) {
++        const unsigned owed = __atomic_exchange_n(&s_vblank_owed, 0u, __ATOMIC_RELAXED);
++        const unsigned calls = gcm_vblank_calls(owed, gcm_vblank_each_on());
++        if (s_vblank_handler_opd && g_ps3_guest_caller)
++            for (unsigned i = 0; i < calls; i++) {
++                ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
++                g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)(s_vblank_count - (calls - 1u - i)),
++                                   0, 0, 0, 0, 0, 0, 0);
++            }
+     }
+     if (p & 2) {
+         /* Delivery waits for a guest thread to reach an HLE call or a timer
+@@ -1066,7 +1103,7 @@ void ppu_gcm_pump(void)
+ 
+ /* Back-compat: the old direct entry points now just mark a tick pending (so any
+  * caller other than the ticker still works) -- delivery stays on the main thread. */
+-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
++void cellGcmTickVBlank(void) { s_vblank_count++; __atomic_fetch_add(&s_vblank_owed, 1u, __ATOMIC_RELAXED); GCM_PENDING_SET(1); }
+ /* Only deliver a flip completion when a flip is actually outstanding.
+  *
+  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
+diff --git a/libs/video/gcm_vblank_each.h b/libs/video/gcm_vblank_each.h
+new file mode 100644
+index 00000000..27f79a04
+--- /dev/null
++++ b/libs/video/gcm_vblank_each.h
+@@ -0,0 +1,22 @@
++/* Opt-in PS3RECOMP_GCM_VBLANK_EACH=1: one vblank handler call per vblank tick.
++ *
++ * Ticks only mark a vblank pending; a pump delivers the handler later. Ticks
++ * that fire close together (the ticker catching up after a long FIFO drain)
++ * used to merge into one call, so a title that counts handler calls saw ~35
++ * a second for 62.5 ticks (MotorStorm: Pacific Rift racing). Its frame gate
++ * waits for two calls, so counting every tick is what makes the gate run at
++ * the display rate. Header-only so the runtime and its test share it. */
++#ifndef GCM_VBLANK_EACH_H
++#define GCM_VBLANK_EACH_H
++
++#define GCM_VBLANK_EACH_MAX 8u   /* calls per pump at most: a long stall does not replay seconds of vblanks */
++
++/* Handler calls for one pump that found the vblank bit set, given the ticks
++ * owed since the last pump. Off: one call, as before. */
++static inline unsigned gcm_vblank_calls(unsigned owed, int each)
++{
++    if (!each || owed <= 1u) return 1u;
++    return owed < GCM_VBLANK_EACH_MAX ? owed : GCM_VBLANK_EACH_MAX;
++}
++
++#endif
+diff --git a/libs/video/tests/test_gcm_vblank_each.c b/libs/video/tests/test_gcm_vblank_each.c
+new file mode 100644
+index 00000000..bd95e7b2
+--- /dev/null
++++ b/libs/video/tests/test_gcm_vblank_each.c
+@@ -0,0 +1,28 @@
++/* gcm_vblank_each.h (opt-in PS3RECOMP_GCM_VBLANK_EACH=1): off, a pump that
++ * finds the vblank bit makes one handler call whatever the ticks owed (the
++ * old behaviour); on, one call per tick owed, at least one, at most
++ * GCM_VBLANK_EACH_MAX. Synthetic.
++ * Build: cc -std=gnu17 -I libs/video libs/video/tests/test_gcm_vblank_each.c */
++#include "gcm_vblank_each.h"
++#include <stdio.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++int main(void)
++{
++    for (unsigned o = 0; o < 40; o++) T(gcm_vblank_calls(o, 0) == 1u, "off: always one call");
++    T(gcm_vblank_calls(0, 1) == 1u, "on: a bit with nothing owed still delivers one call");
++    T(gcm_vblank_calls(1, 1) == 1u, "on: one tick, one call");
++    T(gcm_vblank_calls(2, 1) == 2u, "on: two merged ticks, two calls");
++    T(gcm_vblank_calls(7, 1) == 7u, "on: seven ticks, seven calls");
++    T(gcm_vblank_calls(GCM_VBLANK_EACH_MAX, 1) == GCM_VBLANK_EACH_MAX, "on: the cap itself");
++    T(gcm_vblank_calls(1000, 1) == GCM_VBLANK_EACH_MAX, "on: a long stall is capped");
++    /* Over a stream of pumps the calls add up to the ticks when no pump owes more than the cap. */
++    unsigned ticks = 0, calls = 0;
++    const unsigned pattern[] = { 1, 2, 1, 3, 2, 1, 1, 2 };
++    for (int r = 0; r < 100; r++) for (unsigned i = 0; i < 8; i++) { ticks += pattern[i]; calls += gcm_vblank_calls(pattern[i], 1); }
++    T(calls == ticks, "on: every tick becomes a call");
++    printf("gcm vblank each checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

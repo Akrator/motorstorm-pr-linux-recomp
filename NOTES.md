@@ -1412,3 +1412,251 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   - The picture is correct; no errors.
   - **Stage A's goal (≥ 30 fps racing, headless) is reached on average.**
   - Proposed as runner defaults after the user's on-screen check.
+
+### Stage B, first analysis (2026-11-30, from logs and the executable; no run)
+
+- **Flip settings:** the game calls `SetFlipMode(mode=2)`, then `mode=1` (`CELL_GCM_DISPLAY_VSYNC`), and
+  `SetVBlankHandler(opd=0x0108C588)`. There is no `SetSecondVFrequency`.
+- **The vblank handler** (OPD → code `0x00522448`, toc `0x010AFBE4`; summary, not a listing):
+  - It increments a counter at `[*(toc−0x6A54)]+4` and compares it with a target at `*(*(toc−0x6A38))`.
+  - It returns until the counter reaches the target. Then it toggles a flag in a 72-byte-stride per-frame table
+    (`*(toc−0x6A40)`), a "next frame may proceed" signal.
+- **The target** is at `0x011478BC` and its initial value in the executable is **1**, so it fires every vblank.
+  The intro already runs at 50–55 fps headless.
+- **Inference (unverified):** the game is not hard-capped at 30 fps. Racing at ~31 fps is load-limited, and
+  stage B is mostly more throughput work.
+- **To verify first:** whether `0x011478BC` changes at runtime (a PPU write watch), and how the game advances
+  game time (per vblank count or a measured delta), before any change to pacing.
+
+### All tracks, headless (2026-11-30, `runs/levels-20261130-0638-yf06`, `tools/level_test.sh 16` with 0029–0031 on)
+
+| TRACK | Track (from the settings screen) | Loading | Racing mean / min fps | Errors |
+|---|---|---|---|---|
+| 0 | Kanaloa Bay | 11 s | 32.0 / 30.6 | 0 |
+| 1 | Sugar Rush | 9 s | 30.5 / 26.8 | 0 |
+| 2 | Mudslide | 9 s | 29.6 / 27.2 | 0 |
+| 3 | Cascade Falls | 8 s | 28.5 / 26.4 | 0 |
+| 4 | Beachcomber | 10 s | 31.2 / 28.9 | 0 |
+| 5 | Colossus Canyon | 10 s | 30.3 / 26.9 | 0 |
+| 6 | Caldera Ridge | 8 s | 41.8 / 36.1 | 0 |
+| 7 | Badlands | 16 s | 41.9 / 37.5 | 0 |
+| 8 | The Edge | 9 s | 38.1 / 34.7 | 0 |
+| 9 | Paradise Beach | 9 s | 38.9 / 36.6 | 0 |
+| 10 | The Rift | 10 s | 31.8 / 28.6 | 0 |
+| 11 | Scorched | 8 s | 36.0 / 26.9 | 0 |
+| 12 | Razorback | 9 s | 32.1 / 25.8 | 0 |
+| 13 | Rain God Spires | 7 s | 39.6 / 37.0 | 0 |
+| 14 | Wildfire | 9 s | 32.5 / 30.4 | 0 |
+| 15 | (no selection screenshot) | 9 s | 30.5 / 24.4 | 0 |
+
+- 16 distinct runs; 15 tracks are confirmed by their settings screen, and all race frames render.
+- The volcanic tracks (Caldera Ridge, Badlands) look grey. That is plausibly their art, not yet compared with
+  RPCS3.
+- The slowest tracks are the jungle and mud ones (Cascade Falls 28.5, Mudslide 29.6); the fastest are the
+  volcanic and open ones (~39–42).
+
+### Stage B, iteration 1 (2026-11-30): the race's frame pacing is not the limit
+
+- **Write watch** (`runs/race-chain-vbtarget-KLTXrNhZ`, `PPU_WWATCH=0x011478BC`):
+  - The main loop (`0x005226A8`) stores **2** into the vblank target in a race (62 writes in the run): two vblanks
+    per frame, so a 30 fps design.
+  - The value is copied each frame from a field (+0x18) of the current game state, so it is per mode, not
+    adaptive. The executable's initial value 1 is presumably the menus' and intro's; they run at 50+ fps.
+- **Opt-in `PS3RECOMP_MSPR_VBLANK_TARGET=n`** (`port/mspr_pacing.h`, hooked before `cellGcmTickVBlank` in
+  `frame_clock`): overrides the target. Test `port/tests/test_mspr_pacing.cpp`: 5 checks.
+- **Game-speed check:** `tools/race_capture.sh` saves `window_start.ppm` and `window_end.ppm` at the ends of the
+  20 s racing window. Comparing their HUD race timers with wall time:
+
+  | Run | Racing fps (mean / min) | HUD timer over 20 s wall |
+  |---|---|---|
+  | Game's target 2 (`runs/race-chain-vbt2b-JJ4julvh`) | 31.8 / 30.0 | 06.33 → 27.46 (21.1 s) |
+  | Forced target 1 (`runs/race-chain-vbt1b-dAYmY2t1`) | 32.6 / 29.6 | 04.86 → 25.73 (20.9 s) |
+
+  - The window is measured in whole seconds, so both timers run at real time.
+  - Both pictures are correct; no errors.
+- **Conclusion:** at ~32 fps the race is load-limited. The game's 2-vblank pacing is not binding (our 60 Hz tick
+  catches up in bursts, so racing already exceeds 30), and lifting it gains nothing yet. The override stays
+  useful for later, once a frame takes under 16.7 ms.
+- **Pitfall recorded:** the Bash tool runs zsh. An unquoted `$OPT` holding several `VAR=value` words is not split,
+  so `env` gets one assignment and the rest are silently lost. The first pair of runs
+  (`runs/race-chain-vbt2-4wcxZ8e4`, `runs/race-chain-vbt1-FVPItRqF`) is invalid for that reason. Use `${=OPT}`
+  or literal arguments.
+
+### Stage B, iteration 2 (2026-11-30): batched CMP32 vertex decode, no measurable gain
+
+- **Stack samples with 0029–0031** (`runs/race-chain-stacksB-JzD3AAHQ`):
+  - The RSX thread is busy in 34/39 samples.
+  - Vertex work ~14 samples: the per-element slow path `rsx_vertex_decode_element` for CMP32 (3), `fetch_many`
+    (4), plan prepare and init (5), remap (2).
+  - `decode_texel` 3.
+- **Opt-in `PS3RECOMP_VTX_CMP_FAST=1`** (`rsx_vertex_compact.c`, `rsx_vertex_cmp32_decode`): CMP32 (11:11:10
+  packed normals) is decoded in the batched stable-range loop instead of per element.
+  - Test `libs/video/tests/test_vertex_cmp_fast.c`: 6 checks; 4,096 words including all sign edges, bit-for-bit
+    equal to the slow path for sizes 3 and 4.
+  - Vertex suites and the engine suite pass with it off and on.
+  - The first version did not compile (commas in a macro argument). Stale test binaries had looked like passes, so
+    every test was rebuilt from scratch and rerun.
+- **Result** (`runs/levels-20261130-0744-C1fF`, with 0029–0031):
+
+  | Track | Racing fps (mean / min) | Baseline |
+  |---|---|---|
+  | Kanaloa Bay | 32.2 / 28.9 | 32.0 |
+  | Mudslide | 31.2 / 26.4 | 29.6 |
+  | Cascade Falls | 28.3 / 25.5 | 28.5 |
+
+  - Within noise; no errors. Keep it opt-in.
+  - Sugar Rush did not race: the menu script stalled on the opponent screen (a lost Cross press), with no crash
+    or core dump. It raced fine in the all-track run, so this is a menu drift.
+- **Two stage B iterations in a row without a measurable gain.**
+
+### Stage B, iteration 3 (2026-11-30): the small targets are used up
+
+- The stack samples put fetch plan setup at 5/39, but the profile (`runs/race-chain-perfdefaults-xOeqfQBM`)
+  shows `rsx_vertex_fetch_plan_prepare` at 0.24 % and `_init` at 0.10 % of all samples, about 1–2 % of the RSX
+  thread. That was sampling noise; no memo built.
+- The RSX thread's remaining cost is a long tail: `fetch_many` ~13 %, `decode_texel` ~9 %, remap ~5 % (with
+  0029), FIFO, dispatch, `sink_end` and pipeline lookup a few % each. No single item is measurable through race
+  noise (about ±1 fps).
+- **Larger options for beyond ~32 fps, each its own project:**
+  - (1) **Vertex data cache:** keep converted vertex data on the GPU across frames for unchanged guest buffers
+    (static meshes are re-fetched and re-uploaded every frame). It needs a content check: a sparse hash every
+    frame and a full one on change, like the texture cache. Biggest expected gain, and some risk with
+    SPU-written vertex data.
+  - (2) **Parallel vertex fetch:** split each batch's vertex conversion across worker threads, keeping command
+    order on the RSX thread.
+  - (3) **GPU texture decode** for the ~3 textures that change every frame: identify them first.
+  - (4) **Frame pacing with the override (`PS3RECOMP_MSPR_VBLANK_TARGET=1`):** only useful once frames take
+    under 16.7 ms.
+- Loop stopped after stage B iterations 1–3 (two without a measurable gain, then no measurable target left) for
+  the user's choice.
+
+### 2026-12-01 stage C1 step 1: how much vertex data repeats between frames
+- Diagnostic `RSX_ENGINE_VTX_STATS=1` (toolkit `libs/video/rsx_vertex_repeat.h`, engine `dc_fetch`; test
+  `test_vertex_repeat.c`, 21 checks; engine suite passes with it on and off). Never changes rendering. Each fetched draw
+  gets a source key (layout, enabled array descriptors, base offset, inline length, reference list) and a hash of its
+  converted vertices, compared with the previous frame.
+- Observation (`runs/levels-20261201-0649-1F3I`, tracks 0–3 with 0029–0031, racing, 150-frame windows):
+
+  | track | draws/frame | MB/frame | fetch ms/frame | repeat draws | repeat bytes | repeat ms | changed | new bytes |
+  |---|---|---|---|---|---|---|---|---|
+  | 0 Kanaloa Bay | 3100–4200 | 22–28 | 5.4–6.8 | 88–91 % | 78–86 % | 4.3–6.0 | 0 % | 14–22 % |
+  | 1 Sugar Rush | 2800–3800 | 23–27 | 5.8–6.9 | 98–99 % | 82–86 % | 4.6–5.8 | 0 % | 14–18 % |
+  | 2 Mudslide | 3200–5900 | 27–42 | 5.7–8.7 | 68–79 % | 48–63 % | 3.6–6.3 | 0 % | 37–52 % |
+  | 3 Cascade Falls | 3900–4600 | 20–26 | 5.0–6.3 | 97–99 % | 79–85 % | 3.9–5.5 | 0 % | 15–21 % |
+
+- Observation: no draw ever kept its source key with different content ("changed" 0 % everywhere). Data the game
+  rewrites per frame (the "new" share: likely skinned or particle data written to fresh ring addresses) arrives under a
+  new key. Racing fps with the diagnostic's hashing: 27.1–29.2, 0 errors, picture correct (`sheet.png`).
+- Conclusion: the C1 gate (≥ 30 % repeating bytes) passes clearly. A cache would save ~4–6 ms of CPU fetch per frame on
+  the RSX thread (of a ~31 ms frame) plus the upload of ~15–25 MB/frame once hits stay on the GPU (step 3).
+- Unknown: the cost of validating a hit. "changed" 0 % says in-place rewrites are rare, but a cache must still check the
+  source bytes; hashing the source arrays (compact formats, smaller than the float4 output) must stay well below the fetch.
+
+### 2026-12-01 stage C1 step 2: the vertex cache (opt-in `PS3RECOMP_VTX_CACHE=1`)
+- Toolkit: `libs/video/rsx_vertex_cache.h` (header-only; key = how the draw reads: layout mask/stride, each slot's
+  descriptor, default and stable_first, base offset, divider mask, inline stride, reference list; source hash = 4-lane
+  multiply hash over the union of the enabled attributes' stable ranges; entry- and byte-bounded LRU,
+  `PS3RECOMP_VTX_CACHE_MB` default 256). Engine `dc_fetch` looks up after `rsx_vertex_fetch_plan_prepare`; a hit points
+  the draw at the cached bytes (`dc.draw_verts`; `vk_eng_draw` copies them into its ring at once), a miss fetches and
+  inserts. Draws with an attribute resolved per vertex (no stable range) are not cached.
+- Test `test_vertex_cache.c`, 38 checks: hit/miss/stale/LRU/byte bound/refusal; range union hashing; coverage over 400
+  random fetch plans (every type, stride, divider, inline): no byte outside the hashed ranges changes the output, every
+  byte inside changes the source hash. Also passes with CMP_FAST and RANGE_REMAP. Engine suite passes cache on and off.
+- Observation (`runs/levels-20261201-0704-plZt`, with 0029–0031): racing 32.8 / 32.5 / 31.2 / 27.9 fps vs baseline
+  32.2 / – / 31.2 / 28.3 (`runs/levels-20261130-0744-C1fF`): within noise. 0 errors, pictures correct. Hits ~99 %
+  (2400–4000 draws, 18–25 MB a frame), stale 4–28 a frame, the 256 MB budget fills and evicts 20–40 entries a frame.
+- Observation (perf, Kanaloa Bay, RSX thread, same 20 s window): the RSX thread has ~66.6K samples in both runs
+  (saturated). `rsx_vertex_fetch_many` 11.3K → 0; `rsx_vcache_hash` 4.7K; `[unknown]` 15.2K → 19.2K; `sink_end`
+  2.9K → 4.1K. Net saving ~2.5K samples (~4 %) — too small to show in fps.
+- Hypothesis: `[unknown]` is mostly the copy into the Vulkan ring (libc memcpy / driver), now reading cache entries
+  that are cold in the CPU cache instead of `dc.verts` just written. A hit only pays off if it also skips that copy:
+  C1 step 3, GPU-resident entries.
+- Observation (game speed, HUD timer over the 20 s wall window): +21.2 / +21.1 / +20.2 / +17.2 s with the cache;
+  baseline Cascade Falls +18.2 s, Kanaloa Bay +21.2 s. Same as without the cache. Cascade Falls (~28 fps) runs slower
+  than real time: the game appears to advance a fixed step per frame below 30 fps. (The wall window is whole seconds.)
+
+### 2026-12-01 stage C1 step 3: GPU-resident vertex cache (arena mode, default under `PS3RECOMP_VTX_CACHE=1`)
+- Toolkit: backend call `rsx_draw_backend.vertex_arena` (optional; Vulkan `vk_eng_vertex_arena`: one coherent host
+  buffer with vertex usage, the cache size). `vk_eng_draw` binds it at an offset when the vertices lie inside it,
+  batched and unbatched, instead of copying into a ring. The cache (`rsx_vertex_cache.h` arena mode) stores entries in
+  8 segments; a full segment moves on to the least recently used one, drops its entries and runs `submit_and_wait`
+  first if it was ever used. Misses are drawn from their new arena copy too. `PS3RECOMP_VTX_CACHE_ARENA=0` keeps step 2.
+- Tests: `test_vertex_cache.c` 53 checks (arena: placement, LRU segment choice, drain before reuse only, no live entry
+  over rewritten bytes); GPU `test_vulkan_vertex_arena` 8 checks batched and unbatched (arena draws match copied draws,
+  indexed; bytes rewritten after submit_and_wait leave earlier draws intact; release). Engine and other GPU suites pass.
+- Observation: racing 34.2 / 34.1 / 32.4 / 28.2 fps (`runs/levels-20261201-0720-LDz0`) and on repeat 34.0 / 34.0 /
+  32.5 / 29.3 (`runs/levels-20261201-0734-8cjJ`), vs heap mode 32.8 / 32.5 / 31.2 / 27.9 and baseline 32.2 / – / 31.2 /
+  28.3. Four-track mean ~32.4 vs ~31.1: +1.3 fps, repeated. 0 errors, pictures correct. Segments recycle ~0.03–0.09 a
+  frame (one drain every ~11–30 frames); the arena holds ~100–130 MB.
+- Observation (perf, Kanaloa Bay RSX thread): `[unknown]` 19.2K → 14.7K samples (the ring copy is gone);
+  `rsx_vcache_hash` 4.9K (~7.6 % of the thread) is now the cache's main cost.
+- `tools/race_capture.sh` now also writes "window frames: X s wall between their writes" (the two frames' own write
+  times, `cp -p`; the copied live.ppm is rewritten only every 30 frames, so the whole-second "window:" line can be off by
+  ~1 s). Caution: editing the script while a capture runs breaks that capture (bash reads scripts as it goes).
+- **Observation (game speed, exact window):** HUD timer / wall = 21.76/20.31 = 1.07 (34 fps), 21.50/20.33 = 1.06 (34),
+  20.70/20.23 = 1.02 (32.5), 18.83/20.66 = 0.91 (29.3) (`runs/levels-20261201-0734-8cjJ`). Game time follows the frame
+  rate: roughly fps/31.8. The cache does not change game logic; it only moves the frame rate. So above ~32 fps the race
+  runs too fast and below it too slow: the game's own pacing (vblank target 2) is not holding frames at 30.
+- Hypothesis: our vblank clock (`frame_clock`, every 16 ms = 62.5 Hz, not 59.94) and the way the game waits for its
+  second vblank (`0x011478BC` target 2; handler 0x00522448) let frames run ahead, while the game advances a fixed step per
+  frame. Unknown: what the game uses for its time step.
+
+### 2026-12-01 stage C iteration 4: why race time followed the frame rate, and correct pacing (opt-ins)
+- **How the game paces (lifted code):** each frame the main loop (`0x005226A8`) writes NV406E SEMAPHORE_OFFSET 0x480
+  and SEMAPHORE_ACQUIRE into the RSX command stream (`func_00735960` method 0x64, `func_007359D0` method 0x68) and then
+  resets the vblank counter. The vblank handler (`0x00522448`) counts handler calls and, at the target (2 in races),
+  writes the release value into the semaphore. So the GPU, not the CPU, holds each frame for two vblanks, and game time
+  advances per frame.
+- **Why it ran free:** (1) our FIFO walker treats SEMAPHORE_ACQUIRE as a no-op unless `GCM_SEMA_ACQUIRE=1` (existing
+  toolkit option, off by default); (2) vblank ticks that fire close together (frame_clock catching up after a long
+  drain) merged into one handler call: racing, 62.5 ticks/s gave ~35 handler calls/s (`runs/race-chain-pacing-rate-d4EpdhjI`,
+  new diagnostic `PS3RECOMP_GCM_RATE_STATS=1`); (3) frame_clock ticked every 16 ms (62.5 Hz).
+- **New opt-ins:** `PS3RECOMP_GCM_VBLANK_EACH=1` (toolkit `gcm_vblank_each.h`, `cellGcmSys.c`: one handler call per
+  tick owed, at most 8 a pump; test `test_gcm_vblank_each.c` 47 checks; GCM flip-pacing/status/stream/handler-thread
+  tests pass, the last also with the option on). `PS3RECOMP_VBLANK_EXACT=1` (port `vblank_clock.h`, `frame_clock`:
+  60000/1001 Hz on a nanosecond clock, catch-up bound 240 then resync; test `port/tests/test_vblank_clock.cpp` 8 checks).
+- **Observation, acquire + each (62.5 Hz clock)** (`runs/race-chain-pacing-sema-gR5Vhkvn`): handler calls = ticks,
+  flips 31.2/s, racing 31.2 fps; race timer 21.00 s over 20.27 s wall = 1.036 ≈ 62.5/60. So game time = vblanks/60.
+- **Observation, acquire + each + exact** (`runs/levels-20261201-0758-iUUU`, with the cache and 0029–0031): ticks
+  59.9–60.0/s, handler calls equal, flips 30.0/s; racing 29.9 fps (min 29.0); race timer exactly 20.00 s over
+  20.07–20.12 s wall (0.997 ≈ 59.94/60). Game speed correct. One acquire gave up after 100 ms (offset 0x480, during
+  loading). Caveat: only TRACK=0 is a valid track there: the intro and menus now run at real speed, so the menu script's
+  presses landed early (TRACK=1 and 3 raced Kanaloa Bay, TRACK=2 stopped on the Mudslide settings screen).
+  `tools/race_capture.sh` now takes `MENU_SCALE=<percent>` to stretch the press times.
+- Consequence for measuring: with correct pacing racing is capped at 30 fps by design, so racing fps no longer shows
+  throughput. Toward 60 fps the benchmark becomes pacing + `PS3RECOMP_MSPR_VBLANK_TARGET=1` (one vblank a frame, cap
+  59.94), and the game-speed check tells whether the game derives its step from the vblanks counted.
+
+### 2026-12-01 stage C iteration 5: pacing with the vblank target forced to 1 — no
+- Run `runs/levels-20261201-1943-LhBs` (pacing set + `PS3RECOMP_MSPR_VBLANK_TARGET=1` + cache + 0029–0031,
+  `MENU_SCALE=130`: all four tracks now selected correctly, pictures correct, 0 errors).
+- Observation: racing 26.2 / 17.6 / 24.3 / 21.4 fps (flips 18–24/s at the end of the window), 1–6 acquires gave up
+  after 100 ms per track. Race timer over the exact window: 17.87/19.17 = 0.93, 11.97/20.49 = 0.58, 15.60/19.73 = 0.79,
+  ~14.6/19.76 = 0.74 — for tracks 1–3 that is flips/30 (0.62 / 0.80 / 0.75).
+- Conclusion: in a race the game advances a fixed 1/30 s per frame, not per vblank counted. With correct pacing the
+  race is a 30 fps design; a 60 fps race needs the game's own time step halved as well (a patch to game behaviour, with
+  physics and AI risk), not only a lower vblank target. Forcing target 1 also slows frames (CPU and GPU serialise on
+  the one-vblank gate). Stage B iteration 1's "real-time speed at target 1" held only because fps stayed ~32.
+- Measuring from now on: throughput with the unpaced benchmark (as in iterations 1–3); correctness (speed, picture) with
+  the paced set and `MENU_SCALE=130`.
+
+### 2026-12-01: pacing set made the runner default (the user agreed)
+- `port/main.cpp` sets `GCM_SEMA_ACQUIRE=1`, `GCM_SEMA_ACQUIRE_MS=100`, `PS3RECOMP_GCM_VBLANK_EACH=1`,
+  `PS3RECOMP_VBLANK_EXACT=1` unless set (each off with =0). Not committed.
+- Verification run `runs/levels-20261201-2003-nj9D` (defaults only for pacing, `MENU_SCALE=130`, cache + 0029–0031): all four
+  tracks selected correctly, pictures correct, 0 errors, no acquire gave up, vblanks 60/s = handler calls. But racing
+  18.6–23.4 fps and the race timer at ~flips/30 (0.61 / 0.64 / 0.77). **Invalid as a benchmark:** another game
+  (`rs2client.exe` under Wine) and Chrome were using the CPU (load ~4); the port got ~30 % fewer CPU samples than the
+  iteration 4 run (251K vs 357K, RSX thread 41K vs 58K). Rerun on an idle machine.
+- Observation that stands: below 30 fps a paced race slows down in proportion (fixed 1/30 s step a frame), as on the
+  console. So the dips below 30 now show as slow motion, not as a faster clock: throughput work on the dips matters.
+- **Rerun on an idle machine** (`runs/levels-20261201-2049-gUyp`, same settings): racing 29.6 / 29.9 / 24.6 / 25.6 fps
+  (min 23.7 / 28.8 / 12.8 / 22.0), 0 errors, no acquire gave up, pictures and track selection correct. Race timer over
+  the exact window: 20.00/20.33 (0.98), 19.97/20.07 (0.995), 16.87/20.75 (0.81), 16.80/19.88 (0.85). Kanaloa Bay and
+  Sugar Rush keep real time at 30 fps; Mudslide and Cascade Falls dip below 30 and slow down in proportion. The pacing
+  defaults are confirmed; the dips are the next throughput target.
+- Exported as patches 0032 (vertex cache, arena, repeat diagnostic, CMP32 fast path; opt-in) and 0033 (one vblank
+  handler call per tick, GCM rate diagnostic), built and tested on a clean ps3recomp + 0013–0033 tree (engine suite with
+  the cache off and on, 53 + 21 + 6 + 47 checks, GCM flip and handler-thread tests, GPU arena 8 batched and unbatched,
+  async flush 5). Not exported: the older frame-chain capture, TEX_STATS, bind memo, font trace and the new
+  `RSX_ENGINE_TEX_CHANGED` diagnostic (untested).

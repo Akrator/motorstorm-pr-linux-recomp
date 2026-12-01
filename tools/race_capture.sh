@@ -4,6 +4,7 @@
 # frame with RSX_ENGINE_FRAME_CHAIN once frames reach race size.
 # usage: tools/race_capture.sh [label] [extra VAR=value ...]
 #   e.g. tools/race_capture.sh subrect PS3RECOMP_ENG_FEEDBACK_SUBRECT=1
+# TRACK=<n> picks the n-th track to the right of the default on the settings screen.
 # PROFILE_STACKS=1 (in the caller's environment) runs the game under gdb with
 # (PROFILE_STACKS=race samples 20-40 s into the race instead of the loading)
 # tools/stack_sampler.py and samples every thread's stack during the race
@@ -62,7 +63,32 @@ press() { echo "$1 ${2:-}" > "$out/pad.txt"; }
 # seconds since start : button (CROSS 0x4000, DOWN 0x0040 held 4 reports)
 # intro skip, Zeitfahren, Freies Spiel, settings, opponents, motorbike. Gaps are
 # wide because a press during a menu transition is lost and the path drifts.
-script=( "25:0x4000" "40:0x0040:4" "48:0x4000" "60:0x0040:4" "68:0x4000" "80:0x4000" "92:0x4000" "104:0x4000" )
+script=( "25:0x4000" "40:0x0040:4" "48:0x4000" "60:0x0040:4" "68:0x4000" )
+# TRACK=<n> (in the caller's environment): on the Free Play settings screen,
+# move to the track row (DOWN) and step n tracks to the right (RIGHT 0x0020)
+# before confirming. 0 or unset keeps the default track (Kanaloa Bay). The
+# screen after the last step is saved as steps/NN_before_0x4000.ppm, which
+# names the track the run raced.
+track=${TRACK:-0}
+if [ "$track" -gt 0 ] 2>/dev/null; then
+    script+=( "76:0x0040:4" )
+    t=78
+    for _ in $(seq 1 "$track"); do script+=( "$t:0x0020:4" ); t=$((t + 2)); done
+    t=$((t + 4))
+    script+=( "$t:0x4000" "$((t + 12)):0x4000" "$((t + 24)):0x4000" )
+else
+    script+=( "80:0x4000" "92:0x4000" "104:0x4000" )
+fi
+# MENU_SCALE=<percent> (caller's environment, default 100) stretches every press
+# time: with the game's own frame pacing on (GCM_SEMA_ACQUIRE=1 ...) the intro
+# and menus run at their real speed and the default times land too early.
+scale=${MENU_SCALE:-100}
+if [ "$scale" != 100 ]; then
+    for k in "${!script[@]}"; do
+        IFS=: read -r at mask hold <<< "${script[$k]}"
+        script[$k]="$(( at * scale / 100 )):$mask${hold:+:$hold}"
+    done
+fi
 mkdir -p "$out/steps"
 t0=$(date +%s); i=0; status=1; load_start=0; load_end=0
 while kill -0 $game 2>/dev/null; do
@@ -87,9 +113,17 @@ while kill -0 $game 2>/dev/null; do
         since=$(( $(date +%s) - load_end ))
         if [ $perf_state -eq 0 ] && [ $since -ge ${PROFILE_PERF_AFTER:-20} ]; then
             echo enable >&7; read -r -t 5 _ <&8; perf_state=1; perf_t0=$(date +%s)
+            cp -p "$out/live.ppm" "$out/window_start.ppm" 2>/dev/null   # game speed: HUD timer vs wall time
             echo "perf: recording from $since s into the race" >> "$out/timing.txt"
         elif [ $perf_state -eq 1 ] && [ $(( $(date +%s) - perf_t0 )) -ge ${PROFILE_PERF_SECONDS:-20} ]; then
             echo disable >&7; read -r -t 5 _ <&8; perf_state=2
+            cp -p "$out/live.ppm" "$out/window_end.ppm" 2>/dev/null
+            echo "window: $(( $(date +%s) - perf_t0 )) s wall between window_start.ppm and window_end.ppm" >> "$out/timing.txt"
+            # Exact: the two frames' own write times (cp -p keeps them; live.ppm is
+            # rewritten every 30 frames, so the copy time can be a second off).
+            ws=$(LC_ALL=C stat -c %.3Y "$out/window_start.ppm" 2>/dev/null); we=$(LC_ALL=C stat -c %.3Y "$out/window_end.ppm" 2>/dev/null)
+            [ -n "$ws" ] && [ -n "$we" ] && \
+                echo "window frames: $(awk -v a="$ws" -v b="$we" 'BEGIN{printf "%.3f", b-a}') s wall between their writes" >> "$out/timing.txt"
             echo "perf: recorded ${PROFILE_PERF_SECONDS:-20} s" >> "$out/timing.txt"
             status=0; break       # a profile run ends here; no frame capture needed
         fi

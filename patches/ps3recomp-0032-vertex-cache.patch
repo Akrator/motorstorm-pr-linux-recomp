@@ -1,0 +1,1440 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 223d54f9..0f077808 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1136,6 +1136,34 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_async_flush PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            add_executable(test_vulkan_vertex_arena
++                libs/video/tests/test_vulkan_vertex_arena.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_vertex_arena.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_vertex_arena PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_vertex_arena PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_vertex_arena PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_vertex_arena PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_vertex_arena PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1166,6 +1194,11 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_async_flush PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_vertex_arena PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_vertex_arena PROPERTIES LINKER_LANGUAGE CXX)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_batch_copy PRIVATE
+                     glslang::glslang-default-resource-limits)
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index a5beed80..237d0b76 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -17,6 +17,8 @@
+ #include "rsx_restart_cuts.h"
+ #include "rsx_tiling.h"
+ #include "rsx_vertex_formats.h"
++#include "rsx_vertex_repeat.h"
++#include "rsx_vertex_cache.h"
+ #include "rsx_vp_decompiler.h"
+ 
+ #include <stdio.h>
+@@ -270,6 +272,8 @@ static struct {
+     u8* verts;
+     u64 verts_cap;
+     u32 n_verts;
++    /* What the draw uploads: dc.verts, or a PS3RECOMP_VTX_CACHE entry. */
++    const u8* draw_verts;
+ 
+     /* Canonical ATTR0..15 float4 snapshots for register-based vertices.
+      * Bounded separately from compact GPU staging; never fetch stale arrays. */
+@@ -2801,6 +2805,7 @@ static void dc_reset(void)
+     dc.inl = NULL;
+     dc.inl_bytes = 0;
+     dc.n_immediate = 0;
++    dc.draw_verts = NULL;
+ }
+ 
+ static int dc_push_ref(u32 vertex_id, u32 base_index)
+@@ -2901,6 +2906,147 @@ static int dc_reserve_indices(u32 count)
+     return 1;
+ }
+ 
++/* Diagnostic RSX_ENGINE_VTX_STATS=1 (stage C1 step 1): every 150 frames, how
++ * many fetched draws and converted bytes repeat the previous frame exactly
++ * (rsx_vertex_repeat.h), and the fetch time spent on each category. Decides
++ * whether a cross-frame vertex cache can pay off. Never changes behaviour. */
++static struct { int on; u32 frame, last; rsx_vrep* r; u64 ns[3]; } s_vtxst = { .on = -1 };
++static int eng_vtxstats_on(void)
++{
++    if (s_vtxst.on < 0) {
++        const char* e = getenv("RSX_ENGINE_VTX_STATS");
++        s_vtxst.on = e && *e && atoi(e) != 0;
++        if (s_vtxst.on) {
++            s_vtxst.r = (rsx_vrep*)malloc(sizeof(rsx_vrep));
++            if (s_vtxst.r) rsx_vrep_init(s_vtxst.r); else s_vtxst.on = 0;
++        }
++    }
++    return s_vtxst.on;
++}
++static void eng_vtxstats_record(const rsx_vertex_layout_plan* layout, u64 ns)
++{
++    rsx_vrep* r = s_vtxst.r;
++    if (!s_vtxst.frame) s_vtxst.frame = s_vtxst.last = g.frames;
++    if (g.frames != s_vtxst.last) { rsx_vrep_next_frame(r); s_vtxst.last = g.frames; }
++    /* Source key: layout, each enabled array's descriptor, base offset,
++     * inline stream length, and the reference list. */
++    u64 key = rsx_vrep_hash(&layout->mask, sizeof layout->mask, 1469598103934665603ull);
++    key = rsx_vrep_hash(&layout->stride, sizeof layout->stride, key);
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++)
++        if (layout->mask & (1u << a))
++            key = rsx_vrep_hash(&dc.fetch_plan.attr[a].desc, sizeof dc.fetch_plan.attr[a].desc, key);
++    key = rsx_vrep_hash(&dc.fetch_plan.base_offset, sizeof dc.fetch_plan.base_offset, key);
++    key = rsx_vrep_hash(&dc.inl_bytes, sizeof dc.inl_bytes, key);
++    key = rsx_vrep_hash(&dc.n_refs, sizeof dc.n_refs, key);
++    key = rsx_vrep_hash(dc.refs, (size_t)dc.n_refs * sizeof *dc.refs, key);
++    const u64 bytes = (u64)dc.n_refs * layout->stride;
++    const u64 content = rsx_vrep_hash(dc.draw_verts, (size_t)bytes, 0x9E3779B97F4A7C15ull);
++    s_vtxst.ns[rsx_vrep_record(r, key, content, bytes)] += ns;
++    if (g.frames - s_vtxst.frame >= 150u) {
++        const double f = (double)(g.frames - s_vtxst.frame);
++        const double d = (double)(r->draws[0] + r->draws[1] + r->draws[2]);
++        const double b = (double)(r->bytes[0] + r->bytes[1] + r->bytes[2]);
++        fprintf(stderr, "[rsx engine] vertex fetch per frame: %.0f draws %.2f MB %.2f ms; "
++                "repeat %.0f%% draws %.0f%% bytes %.2f ms, changed %.0f%%/%.0f%% %.2f ms, "
++                "new %.0f%%/%.0f%% %.2f ms; dropped %llu\n",
++                d / f, b / f / 1048576.0, (s_vtxst.ns[0] + s_vtxst.ns[1] + s_vtxst.ns[2]) / f / 1e6,
++                d ? 100.0 * r->draws[0] / d : 0, b ? 100.0 * r->bytes[0] / b : 0, s_vtxst.ns[0] / f / 1e6,
++                d ? 100.0 * r->draws[1] / d : 0, b ? 100.0 * r->bytes[1] / b : 0, s_vtxst.ns[1] / f / 1e6,
++                d ? 100.0 * r->draws[2] / d : 0, b ? 100.0 * r->bytes[2] / b : 0, s_vtxst.ns[2] / f / 1e6,
++                (unsigned long long)r->dropped);
++        memset(r->draws, 0, sizeof r->draws); memset(r->bytes, 0, sizeof r->bytes);
++        memset(s_vtxst.ns, 0, sizeof s_vtxst.ns); r->dropped = 0;
++        s_vtxst.frame = g.frames;
++    }
++}
++
++/* Opt-in PS3RECOMP_VTX_CACHE=1 (rsx_vertex_cache.h): converted vertices kept
++ * across frames. PS3RECOMP_VTX_CACHE_MB bounds it (default 256). A draw is
++ * cacheable only when every enabled attribute in its layout reads one
++ * resolved guest range (the fetch plan's stable range); its key covers how it
++ * reads and its source hash covers exactly those bytes. */
++static struct { int on; rsx_vcache* c; u32 frame; } s_vcache = { .on = -1 };
++static void eng_vcache_drain(void* user)
++{
++    (void)user;
++    if (g.be && g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_VERTEX_RING);
++}
++static int eng_vcache_on(void)
++{
++    if (s_vcache.on < 0) {
++        const char* e = getenv("PS3RECOMP_VTX_CACHE");
++        s_vcache.on = e && *e && atoi(e) != 0;
++        if (s_vcache.on) {
++            const char* m = getenv("PS3RECOMP_VTX_CACHE_MB");
++            u64 mb = m && *m ? (u64)strtoull(m, NULL, 10) : 256u;
++            if (mb < 16u) mb = 16u;
++            s_vcache.c = (rsx_vcache*)malloc(sizeof(rsx_vcache));
++            if (!s_vcache.c || !rsx_vcache_init(s_vcache.c, 65536u, mb << 20)) {
++                free(s_vcache.c); s_vcache.c = NULL; s_vcache.on = 0;
++            } else {
++                /* Arena mode (default; PS3RECOMP_VTX_CACHE_ARENA=0 keeps heap
++                 * copies): entries live in a backend buffer a draw binds in
++                 * place, 8 segments recycled after a full drain. */
++                const char* a = getenv("PS3RECOMP_VTX_CACHE_ARENA");
++                int arena = 0;
++                if (!(a && *a && atoi(a) == 0) && g.be && g.be->vertex_arena) {
++                    u64 bytes = mb << 20;
++                    u8* base = (u8*)g.be->vertex_arena(g.be->user, &bytes);
++                    arena = base && rsx_vcache_set_arena(s_vcache.c, base, bytes, 8u, eng_vcache_drain, NULL);
++                }
++                fprintf(stderr, "[rsx engine] vertex cache on, %llu MB, %s\n", (unsigned long long)mb,
++                        arena ? "in a GPU arena" : "heap copies");
++            }
++        }
++    }
++    return s_vcache.on;
++}
++
++static int eng_vcache_keys(const rsx_vertex_layout_plan* layout, u64* key, u64* src)
++{
++    if (!eng_vcache_on() || !dc.n_refs || !layout->stride) return 0;
++    const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
++    rsx_vcache_range r[RSX_DSP_NUM_VERTEX_ATTR];
++    unsigned nr = 0;
++    /* Fields, not the struct: its padding is indeterminate. */
++    u64 k = rsx_vcache_hash(&layout->mask, sizeof layout->mask, 0x51ED27u);
++    k = rsx_vcache_hash(&layout->stride, sizeof layout->stride, k);
++    k = rsx_vcache_hash(&fp->base_offset, sizeof fp->base_offset, k);
++    k = rsx_vcache_hash(&fp->divider_mask, sizeof fp->divider_mask, k);
++    k = rsx_vcache_hash(&fp->inline_stride, sizeof fp->inline_stride, k);
++    k ^= fp->inline_data ? 0x1A11u : 0u;
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const rsx_vertex_fetch_attr* a = &fp->attr[layout->attrs[slot]];
++        k = rsx_vcache_hash(&a->desc, sizeof a->desc, k);
++        k = rsx_vcache_hash(a->default_value, sizeof a->default_value, k);
++        k = rsx_vcache_hash(&a->stride, sizeof a->stride, k);
++        if (!a->desc.type || !a->desc.size) continue;       /* default value only */
++        if (!a->stable_base || !a->elem_size) return 0;      /* resolved per vertex: not cached */
++        r[nr].p = a->stable_base;
++        r[nr].n = (size_t)(a->stable_last - a->stable_first) * a->stride + a->elem_size;
++        k = rsx_vcache_hash(&a->stable_first, sizeof a->stable_first, k);
++        nr++;
++    }
++    k = rsx_vcache_hash(&dc.n_refs, sizeof dc.n_refs, k);
++    *key = rsx_vcache_hash(dc.refs, (size_t)dc.n_refs * sizeof *dc.refs, k);
++    *src = rsx_vcache_hash_ranges(r, nr, 0xC0FFEEu);
++    return 1;
++}
++
++static void eng_vcache_report(void)
++{
++    rsx_vcache* c = s_vcache.c;
++    if (!s_vcache.frame) s_vcache.frame = g.frames;
++    if (g.frames - s_vcache.frame < 600u) return;
++    const double f = (double)(g.frames - s_vcache.frame);
++    fprintf(stderr, "[rsx engine] vertex cache per frame: hits %.0f (%.2f MB), misses %.0f, stale %.1f, evicted %.1f, "
++            "refused %.1f, segments recycled %.2f (drains %.2f); %u entries %.0f MB\n",
++            c->hits / f, c->hit_bytes / f / 1048576.0, c->misses / f, c->stale / f, c->evicted / f,
++            c->refused / f, c->recycled / f, c->drains / f, c->count, c->bytes / 1048576.0);
++    c->hits = c->misses = c->stale = c->evicted = c->hit_bytes = c->refused = c->recycled = c->drains = 0;
++    s_vcache.frame = g.frames;
++}
++
+ /* Turn this group's batches into a reference list, recording a CUT rather
+  * than fetching a phantom vertex wherever the restart sentinel appears, then
+  * collapse repeated references and fetch each unique vertex once.
+@@ -2918,6 +3064,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+                 memcpy(dc.verts + (u64)v * layout->stride + slot * 16u,
+                        dc.immediate[v][layout->attrs[slot]], 16u);
+         dc.n_verts = dc.n_immediate;
++        dc.draw_verts = dc.verts;
+         return;
+     }
+     for (u32 b = 0; b < dc.n_arr && dc.fetch_ok; b++)
+@@ -2980,9 +3127,30 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+     }
+ 
+     dc.layout = *layout;
++    const int vst = eng_vtxstats_on();
++    struct timespec vt0, vt1;
++    if (vst) clock_gettime(CLOCK_MONOTONIC, &vt0);
+     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_fetch_ptr, NULL);
+     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
+     rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
++    u64 vc_key = 0, vc_src = 0;
++    const int vc = eng_vcache_keys(layout, &vc_key, &vc_src);
++    const u64 vc_bytes = (u64)dc.n_refs * layout->stride;
++    if (vc) {
++        s_vcache.c->now = g.frames + 1u;
++        const u8* hit = rsx_vcache_lookup(s_vcache.c, vc_key, vc_src, (u32)vc_bytes);
++        if (hit) {
++            dc.n_verts = dc.n_refs;
++            dc.draw_verts = hit;
++            if (vst) {
++                clock_gettime(CLOCK_MONOTONIC, &vt1);
++                eng_vtxstats_record(layout, (u64)(vt1.tv_sec - vt0.tv_sec) * 1000000000ull +
++                                            (u64)(vt1.tv_nsec - vt0.tv_nsec));
++            }
++            eng_vcache_report();
++            return;
++        }
++    }
+     if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
+         dc.fetch_ok = 0;
+         return;
+@@ -2993,6 +3161,17 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+         return;
+     }
+     dc.n_verts = dc.n_refs;
++    dc.draw_verts = dc.verts;
++    if (vc) {
++        const u8* kept = rsx_vcache_insert(s_vcache.c, vc_key, vc_src, dc.verts, (u32)vc_bytes);
++        if (kept && s_vcache.c->arena) dc.draw_verts = kept;   /* bound in place, no ring copy */
++        eng_vcache_report();
++    }
++    if (vst) {
++        clock_gettime(CLOCK_MONOTONIC, &vt1);
++        eng_vtxstats_record(layout, (u64)(vt1.tv_sec - vt0.tv_sec) * 1000000000ull +
++                                    (u64)(vt1.tv_nsec - vt0.tv_nsec));
++    }
+ }
+ 
+ /* ---- sink ---------------------------------------------------------------- */
+@@ -4148,7 +4327,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
+-    g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
++    g.be->draw(g.be->user, topology, dc.draw_verts ? dc.draw_verts : dc.verts, uploaded, layout.stride,
+                indexed ? g.indices : NULL, indexed ? n_draw : 0);
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 0f627958..3dac3bf3 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -335,6 +335,14 @@ typedef struct rsx_draw_backend {
+      * Returns dst, or 0 when the backend cannot (the engine then takes a new
+      * snapshot). */
+     u32  (*depth_snapshot_into)(void* user, u32 depth, u32 dst);
++
++    /* Optional (PS3RECOMP_VTX_CACHE arena mode). A persistent host-mapped
++     * vertex buffer of at least *bytes (in: wanted, out: granted), or NULL.
++     * The engine writes converted vertices into it and keeps them across
++     * frames; `draw` with a `vertices` pointer inside it binds the buffer at
++     * that offset instead of copying. The engine rewrites a part of it only
++     * after submit_and_wait. Called once; it lives until shutdown. */
++    void* (*vertex_arena)(void* user, u64* bytes);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_vertex_cache.h b/libs/video/rsx_vertex_cache.h
+new file mode 100644
+index 00000000..34c30799
+--- /dev/null
++++ b/libs/video/rsx_vertex_cache.h
+@@ -0,0 +1,269 @@
++/* Opt-in PS3RECOMP_VTX_CACHE=1 (stage C1 step 2): converted vertices kept
++ * across frames.
++ *
++ * A draw's converted float4 vertices depend only on (a) how it reads -- the
++ * layout, each attribute's descriptor and default, the base offset and the
++ * reference list -- and (b) the guest bytes it reads. (a) is hashed into the
++ * key, (b) into the source hash over exactly the byte ranges the fetch plan
++ * resolved. An entry is used only when both match; a key whose source
++ * changed is dropped and refetched. So a hit returns what the fetch would
++ * have produced, barring a 64-bit hash collision.
++ *
++ * Bounded by entry count and bytes, least recently used evicted first.
++ * Header-only so the engine and its synthetic test share one definition. */
++#ifndef RSX_VERTEX_CACHE_H
++#define RSX_VERTEX_CACHE_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define RSX_VCACHE_NIL 0xFFFFFFFFu
++
++/* Four independent multiply lanes, 32 bytes a step: memory-bound rather than
++ * latency-bound like a byte-serial FNV. */
++static inline uint64_t rsx_vcache_mix(uint64_t h)
++{
++    h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
++    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
++    h ^= h >> 33;
++    return h;
++}
++
++static inline uint64_t rsx_vcache_hash(const void* data, size_t n, uint64_t seed)
++{
++    const uint8_t* p = (const uint8_t*)data;
++    const uint64_t P = 0x9E3779B97F4A7C15ull;
++    uint64_t a = seed ^ P, b = seed + P, c = ~seed, d = seed * 3u + 1u;
++    size_t i = 0;
++    for (; i + 32 <= n; i += 32) {
++        uint64_t w[4]; memcpy(w, p + i, 32);
++        a = (a ^ w[0]) * P; a ^= a >> 29;
++        b = (b ^ w[1]) * P; b ^= b >> 29;
++        c = (c ^ w[2]) * P; c ^= c >> 29;
++        d = (d ^ w[3]) * P; d ^= d >> 29;
++    }
++    uint64_t h = rsx_vcache_mix(a) ^ rsx_vcache_mix(b + 1) ^ rsx_vcache_mix(c + 2) ^ rsx_vcache_mix(d + 3);
++    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = rsx_vcache_mix(h ^ w) + P; }
++    uint64_t tail = 0;
++    for (size_t k = 0; i < n; i++, k++) tail |= (uint64_t)p[i] << (8u * k);
++    return rsx_vcache_mix(h ^ tail ^ ((uint64_t)n << 3) ^ 0x5bd1e995u);
++}
++
++/* Hash a set of source ranges as their union: interleaved attributes read
++ * overlapping ranges of one buffer, and each byte is hashed once. The ranges
++ * are sorted by start, merged where they overlap or touch, and each merged
++ * range contributes its length and bytes. n <= 16. */
++typedef struct rsx_vcache_range { const uint8_t* p; size_t n; } rsx_vcache_range;
++
++static inline uint64_t rsx_vcache_hash_ranges(rsx_vcache_range* r, unsigned n, uint64_t seed)
++{
++    for (unsigned i = 1; i < n; i++)          /* insertion sort by start */
++        for (unsigned j = i; j > 0 && r[j].p < r[j - 1].p; j--) {
++            rsx_vcache_range t = r[j]; r[j] = r[j - 1]; r[j - 1] = t;
++        }
++    uint64_t h = seed;
++    for (unsigned i = 0; i < n;) {
++        const uint8_t* s = r[i].p;
++        const uint8_t* e = r[i].p + r[i].n;
++        unsigned j = i + 1;
++        for (; j < n && r[j].p <= e; j++)
++            if (r[j].p + r[j].n > e) e = r[j].p + r[j].n;
++        h = rsx_vcache_hash(s, (size_t)(e - s), rsx_vcache_mix(h + (uint64_t)(e - s)));
++        i = j;
++    }
++    return h;
++}
++
++typedef struct rsx_vcache_entry {
++    uint64_t key, src;
++    uint8_t* data;
++    uint32_t bytes;
++    uint32_t chain;             /* next in bucket, or the free list */
++    uint32_t newer, older;      /* LRU links */
++    uint32_t live;
++    uint32_t seg;               /* arena segment, or RSX_VCACHE_NIL (heap) */
++} rsx_vcache_entry;
++
++/* Arena mode (C1 step 3): entries live in a caller-provided buffer the GPU
++ * reads directly, so a hit needs no copy. The arena is cut into segments
++ * filled in turn; a full segment is followed by the least recently used one,
++ * whose entries are all dropped. The GPU may still read a segment's bytes
++ * from a draw already recorded, so `drain` (which must wait until every
++ * submitted draw is complete) runs before any used segment is rewritten. */
++#define RSX_VCACHE_MAX_SEGS 64u
++
++typedef struct rsx_vcache {
++    rsx_vcache_entry* e;
++    uint32_t* bucket;
++    uint32_t cap, nbucket;      /* nbucket: power of two */
++    uint32_t free_head, newest, oldest, count;
++    uint64_t bytes, budget;
++    /* totals; the caller clears them when it reports */
++    uint64_t hits, misses, stale, evicted, hit_bytes, refused, recycled, drains;
++    /* arena mode */
++    uint8_t* arena;
++    uint64_t seg_bytes;
++    uint32_t nseg, cur_seg, now;   /* now: the caller's clock (frames) for segment age */
++    uint64_t seg_head;
++    uint32_t seg_used[RSX_VCACHE_MAX_SEGS];     /* `now` of the last insert or hit, 0 = never */
++    void (*drain)(void* user);
++    void* drain_user;
++} rsx_vcache;
++
++static inline int rsx_vcache_init(rsx_vcache* c, uint32_t cap, uint64_t budget)
++{
++    memset(c, 0, sizeof *c);
++    uint32_t nb = 1;
++    while (nb < cap * 2u) nb <<= 1;
++    c->e = (rsx_vcache_entry*)calloc(cap, sizeof *c->e);
++    c->bucket = (uint32_t*)malloc((size_t)nb * sizeof *c->bucket);
++    if (!c->e || !c->bucket) { free(c->e); free(c->bucket); c->e = NULL; c->bucket = NULL; return 0; }
++    for (uint32_t i = 0; i < nb; i++) c->bucket[i] = RSX_VCACHE_NIL;
++    for (uint32_t i = 0; i < cap; i++) {
++        c->e[i].chain = i + 1 < cap ? i + 1 : RSX_VCACHE_NIL;
++        c->e[i].seg = RSX_VCACHE_NIL;
++    }
++    c->cap = cap; c->nbucket = nb; c->budget = budget;
++    c->free_head = 0; c->newest = c->oldest = RSX_VCACHE_NIL;
++    return 1;
++}
++
++static inline uint32_t rsx_vcache_slot(const rsx_vcache* c, uint64_t key)
++{
++    return (uint32_t)(rsx_vcache_mix(key) & (c->nbucket - 1u));
++}
++
++static inline void rsx_vcache_lru_unlink(rsx_vcache* c, uint32_t i)
++{
++    rsx_vcache_entry* x = &c->e[i];
++    if (x->newer != RSX_VCACHE_NIL) c->e[x->newer].older = x->older; else c->newest = x->older;
++    if (x->older != RSX_VCACHE_NIL) c->e[x->older].newer = x->newer; else c->oldest = x->newer;
++}
++
++static inline void rsx_vcache_lru_front(rsx_vcache* c, uint32_t i)
++{
++    rsx_vcache_entry* x = &c->e[i];
++    x->older = c->newest; x->newer = RSX_VCACHE_NIL;
++    if (c->newest != RSX_VCACHE_NIL) c->e[c->newest].newer = i;
++    c->newest = i;
++    if (c->oldest == RSX_VCACHE_NIL) c->oldest = i;
++}
++
++static inline void rsx_vcache_remove(rsx_vcache* c, uint32_t i)
++{
++    rsx_vcache_entry* x = &c->e[i];
++    uint32_t* link = &c->bucket[rsx_vcache_slot(c, x->key)];
++    while (*link != i) link = &c->e[*link].chain;
++    *link = x->chain;
++    rsx_vcache_lru_unlink(c, i);
++    c->bytes -= x->bytes;
++    if (x->seg == RSX_VCACHE_NIL) free(x->data);   /* arena bytes are reclaimed with their segment */
++    memset(x, 0, sizeof *x);
++    x->seg = RSX_VCACHE_NIL;
++    x->chain = c->free_head; c->free_head = i;
++    c->count--;
++}
++
++static inline uint32_t rsx_vcache_find(const rsx_vcache* c, uint64_t key)
++{
++    for (uint32_t i = c->bucket[rsx_vcache_slot(c, key)]; i != RSX_VCACHE_NIL; i = c->e[i].chain)
++        if (c->e[i].key == key) return i;
++    return RSX_VCACHE_NIL;
++}
++
++/* The cached vertices for (key, src, bytes), or NULL. A key whose source or
++ * size no longer matches is dropped. */
++static inline const uint8_t* rsx_vcache_lookup(rsx_vcache* c, uint64_t key, uint64_t src, uint32_t bytes)
++{
++    const uint32_t i = rsx_vcache_find(c, key);
++    if (i == RSX_VCACHE_NIL) { c->misses++; return NULL; }
++    if (c->e[i].src != src || c->e[i].bytes != bytes) {
++        rsx_vcache_remove(c, i);
++        c->stale++; c->misses++;
++        return NULL;
++    }
++    rsx_vcache_lru_unlink(c, i);
++    rsx_vcache_lru_front(c, i);
++    if (c->e[i].seg != RSX_VCACHE_NIL) c->seg_used[c->e[i].seg] = c->now;
++    c->hits++; c->hit_bytes += bytes;
++    return c->e[i].data;
++}
++
++/* Switch the arena to an arena of nseg segments (nseg <= RSX_VCACHE_MAX_SEGS)
++ * over `bytes` at `arena`; call before any insert. */
++static inline int rsx_vcache_set_arena(rsx_vcache* c, uint8_t* arena, uint64_t bytes, uint32_t nseg,
++                                       void (*drain)(void*), void* drain_user)
++{
++    if (!arena || !drain || nseg < 2 || nseg > RSX_VCACHE_MAX_SEGS || c->count) return 0;
++    c->arena = arena; c->nseg = nseg; c->seg_bytes = (bytes / nseg) & ~(uint64_t)255;
++    if (!c->seg_bytes) { c->arena = NULL; return 0; }
++    c->cur_seg = 0; c->seg_head = 0;
++    memset(c->seg_used, 0, sizeof c->seg_used);
++    c->drain = drain; c->drain_user = drain_user;
++    if (c->budget > c->seg_bytes * 4u) c->budget = c->seg_bytes * 4u;   /* the quarter rule: one segment */
++    return 1;
++}
++
++/* Space for `bytes` in the arena: the current segment, or the least recently
++ * used other one, emptied (after a drain if anything ever used it). */
++static inline uint8_t* rsx_vcache_arena_take(rsx_vcache* c, uint32_t bytes)
++{
++    const uint64_t need = ((uint64_t)bytes + 255u) & ~(uint64_t)255;
++    if (need > c->seg_bytes) return NULL;
++    if (c->seg_head + need > c->seg_bytes) {
++        uint32_t pick = RSX_VCACHE_NIL;
++        for (uint32_t s = 0; s < c->nseg; s++)
++            if (s != c->cur_seg && (pick == RSX_VCACHE_NIL || c->seg_used[s] < c->seg_used[pick])) pick = s;
++        int used = c->seg_used[pick] != 0;
++        for (uint32_t i = 0; i < c->cap; i++)
++            if (c->e[i].live && c->e[i].seg == pick) { rsx_vcache_remove(c, i); c->evicted++; used = 1; }
++        if (used) { c->drain(c->drain_user); c->drains++; }
++        c->recycled++;
++        c->cur_seg = pick; c->seg_head = 0;
++    }
++    uint8_t* p = c->arena + (uint64_t)c->cur_seg * c->seg_bytes + c->seg_head;
++    c->seg_head += need;
++    c->seg_used[c->cur_seg] = c->now ? c->now : 1u;
++    return p;
++}
++
++/* Store a copy of freshly fetched vertices. An entry over a quarter of the
++ * budget is not kept. Returns the stored copy, or NULL. */
++static inline const uint8_t* rsx_vcache_insert(rsx_vcache* c, uint64_t key, uint64_t src,
++                                    const uint8_t* data, uint32_t bytes)
++{
++    if (!bytes || bytes > c->budget / 4u) { c->refused++; return NULL; }
++    uint32_t old = rsx_vcache_find(c, key);
++    if (old != RSX_VCACHE_NIL) rsx_vcache_remove(c, old);
++    /* Heap mode bounds bytes and entries; arena mode bounds entries here and
++     * bytes by segment recycling. */
++    while (c->oldest != RSX_VCACHE_NIL &&
++           (c->free_head == RSX_VCACHE_NIL || (!c->arena && c->bytes + bytes > c->budget))) {
++        rsx_vcache_remove(c, c->oldest);
++        c->evicted++;
++    }
++    if (c->free_head == RSX_VCACHE_NIL) { c->refused++; return NULL; }
++    uint8_t* copy = c->arena ? rsx_vcache_arena_take(c, bytes) : (uint8_t*)malloc(bytes);
++    if (!copy) { c->refused++; return NULL; }
++    memcpy(copy, data, bytes);
++    const uint32_t i = c->free_head;
++    rsx_vcache_entry* x = &c->e[i];
++    c->free_head = x->chain;
++    x->key = key; x->src = src; x->data = copy; x->bytes = bytes; x->live = 1;
++    x->seg = c->arena ? c->cur_seg : RSX_VCACHE_NIL;
++    const uint32_t s = rsx_vcache_slot(c, key);
++    x->chain = c->bucket[s]; c->bucket[s] = i;
++    rsx_vcache_lru_front(c, i);
++    c->bytes += bytes; c->count++;
++    return copy;
++}
++
++static inline void rsx_vcache_destroy(rsx_vcache* c)
++{
++    if (c->e) for (uint32_t i = 0; i < c->cap; i++) if (c->e[i].seg == RSX_VCACHE_NIL) free(c->e[i].data);
++    free(c->e); free(c->bucket);
++    memset(c, 0, sizeof *c);
++}
++
++#endif
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index e8a7d22e..c263acdf 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -330,6 +330,29 @@ int rsx_vertex_fetch_one(
+ /* The stable-range loop for one attribute and one vertex type: `decode`
+  * reads `src` into `v` (pre-set to 0,0,0,1) for components c < n. Elements
+  * outside the stable range take the one-vertex path. */
++/* CMP32 exactly as rsx_vertex_decode_element decodes it: x, y, z and w = 1. */
++static inline void rsx_vertex_cmp32_decode(const u8* src, float* v)
++{
++    const u32 word = ((u32)src[0] << 24) | ((u32)src[1] << 16) | ((u32)src[2] << 8) | (u32)src[3];
++    s32 x = (s32)(word & 0x7FF);
++    s32 y = (s32)((word >> 11) & 0x7FF);
++    s32 z = (s32)((word >> 22) & 0x3FF);
++    if (x & 0x400) x -= 0x800;
++    if (y & 0x400) y -= 0x800;
++    if (z & 0x200) z -= 0x400;
++    v[0] = (float)x / 1023.0f;
++    v[1] = (float)y / 1023.0f;
++    v[2] = (float)z / 511.0f;
++    v[3] = 1.0f;
++}
++
++static int rsx_vertex_cmp_fast_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_VTX_CMP_FAST"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
+ #define RSX_FETCH_LOOP(decode)                                                  \
+     for (u32 i = 0; i < count; i++) {                                           \
+         float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
+@@ -391,6 +414,16 @@ int rsx_vertex_fetch_many(
+         case RSX_VTX_TYPE_SINT16:
+             RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]))
+             break;
++        case RSX_VTX_TYPE_CMP32:
++            /* Opt-in PS3RECOMP_VTX_CMP_FAST=1: the packed 11:11:10 word in the
++             * stable-range loop, decoded once per vertex exactly as
++             * rsx_vertex_decode_element does (it sets x, y, z and w = 1 whatever
++             * the size). Off, it takes the per-element path below. */
++            if (rsx_vertex_cmp_fast_on()) {
++                RSX_FETCH_LOOP(if (c == 0) rsx_vertex_cmp32_decode(src, v))
++                break;
++            }
++            /* fall through */
+         default:   /* RSX_VTX_TYPE_CMP32: one packed word, whatever the size */
+             for (u32 i = 0; i < count; i++)
+                 if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
+diff --git a/libs/video/rsx_vertex_repeat.h b/libs/video/rsx_vertex_repeat.h
+new file mode 100644
+index 00000000..0e94c132
+--- /dev/null
++++ b/libs/video/rsx_vertex_repeat.h
+@@ -0,0 +1,90 @@
++/* Diagnostic RSX_ENGINE_VTX_STATS: how much of a frame's converted vertex
++ * data is an exact repeat of the previous frame. Each draw is recorded with a
++ * source key (where and how it reads: layout, attribute arrays, reference
++ * list) and a content hash of its converted vertices. Compared with the
++ * previous frame a draw is
++ *   repeat  - same key, same content (a cross-frame cache would hit),
++ *   changed - same key, different content (data rewritten in place: a cache
++ *             must miss here),
++ *   fresh   - key not drawn last frame.
++ * Header-only so the engine and its synthetic test share one definition.
++ * Never changes rendering. */
++#ifndef RSX_VERTEX_REPEAT_H
++#define RSX_VERTEX_REPEAT_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define RSX_VREP_SLOTS 16384u   /* power of two; per frame table */
++
++typedef struct rsx_vrep_slot { uint64_t key, content; uint32_t used; } rsx_vrep_slot;
++
++typedef struct rsx_vrep {
++    rsx_vrep_slot tab[2][RSX_VREP_SLOTS];
++    uint32_t cur;               /* table being filled this frame */
++    uint32_t cur_gen, prev_gen; /* generation tags: slot valid iff used == gen */
++    uint32_t gen;
++    uint32_t fill;              /* entries in this frame's table */
++    /* totals since the last rsx_vrep_take */
++    uint64_t draws[3], bytes[3], dropped;
++} rsx_vrep;
++
++enum { RSX_VREP_REPEAT = 0, RSX_VREP_CHANGED = 1, RSX_VREP_FRESH = 2 };
++
++static inline uint64_t rsx_vrep_hash(const void* data, size_t n, uint64_t h)
++{
++    const uint8_t* p = (const uint8_t*)data;
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        uint64_t w; memcpy(&w, p + i, 8);
++        h = (h ^ w) * 1099511628211ull;
++        h ^= h >> 29;
++    }
++    for (; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
++    return h;
++}
++
++static inline void rsx_vrep_init(rsx_vrep* r)
++{
++    memset(r, 0, sizeof *r);
++    r->gen = 1; r->cur_gen = 1; r->prev_gen = 0;
++}
++
++/* Start a new frame: this frame's table becomes the previous one. */
++static inline void rsx_vrep_next_frame(rsx_vrep* r)
++{
++    r->cur ^= 1u;
++    r->prev_gen = r->cur_gen;
++    r->cur_gen = ++r->gen;
++    r->fill = 0;
++}
++
++static inline const rsx_vrep_slot* rsx_vrep_find(const rsx_vrep_slot* t, uint32_t gen, uint64_t key)
++{
++    for (uint32_t i = 0, s = (uint32_t)(key ^ key >> 32) & (RSX_VREP_SLOTS - 1u);
++         i < RSX_VREP_SLOTS; i++, s = (s + 1u) & (RSX_VREP_SLOTS - 1u)) {
++        if (t[s].used != gen) return NULL;
++        if (t[s].key == key) return &t[s];
++    }
++    return NULL;
++}
++
++/* Record one draw; returns its category. A key drawn twice in one frame
++ * (the same buffer drawn again) keeps its first content. */
++static inline int rsx_vrep_record(rsx_vrep* r, uint64_t key, uint64_t content, uint64_t bytes)
++{
++    const rsx_vrep_slot* p = rsx_vrep_find(r->tab[r->cur ^ 1u], r->prev_gen, key);
++    const int cat = !p ? RSX_VREP_FRESH : p->content == content ? RSX_VREP_REPEAT : RSX_VREP_CHANGED;
++    r->draws[cat]++; r->bytes[cat] += bytes;
++    rsx_vrep_slot* t = r->tab[r->cur];
++    uint32_t s = (uint32_t)(key ^ key >> 32) & (RSX_VREP_SLOTS - 1u);
++    for (;; s = (s + 1u) & (RSX_VREP_SLOTS - 1u)) {
++        if (t[s].used != r->cur_gen) break;
++        if (t[s].key == key) return cat;
++    }
++    if (r->fill >= RSX_VREP_SLOTS / 4u * 3u) { r->dropped++; return cat; } /* 3/4 full: stop remembering */
++    t[s].used = r->cur_gen; t[s].key = key; t[s].content = content; r->fill++;
++    return cat;
++}
++
++#endif
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index b6b2f7c4..5982ee67 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -519,6 +519,10 @@ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
+ static void vk_eb_release(void);    /* engine shutdown: rings and pool */
++/* PS3RECOMP_VTX_CACHE arena; see vk_eng_vertex_arena. */
++static vk_buffer s_varena;
++static VkDeviceSize s_varena_bytes;
++
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+ 
+@@ -4774,6 +4778,7 @@ static void vk_eb_release(void)
+ {
+     if (s_eb_pending) vk_eng_flush();
+     vk_af_drain();
++    if (s_varena.buf) { vk_device_idle(); vk_destroy_buffer(&s_varena); memset(&s_varena, 0, sizeof s_varena); s_varena_bytes = 0; }
+     vk_destroy_buffer(&s_af.vb);
+     vk_destroy_buffer(&s_af.ib);
+     vk_destroy_buffer(&s_af.ub);
+@@ -4909,6 +4914,36 @@ static VkDescriptorSet vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescr
+     return set;
+ }
+ 
++/* PS3RECOMP_VTX_CACHE arena (rsx_draw_backend.vertex_arena): one coherent
++ * host buffer the engine's vertex cache lives in; a draw from inside it binds
++ * it at an offset instead of copying into a ring. */
++static void* vk_eng_vertex_arena(void* user, u64* bytes)
++{
++    (void)user;
++    if (s_varena.buf) { *bytes = s_varena_bytes; return s_varena.ptr; }
++    if (!bytes || !*bytes) return NULL;
++    if (vk_create_host_buffer(&s_varena, (VkDeviceSize)*bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
++        !s_varena.coherent || !s_varena.ptr) {
++        if (s_varena.buf) vk_destroy_buffer(&s_varena);
++        memset(&s_varena, 0, sizeof s_varena);
++        VK_LOG("vertex cache arena: no coherent %llu-byte buffer, staying with copies\n", (unsigned long long)*bytes);
++        return NULL;
++    }
++    s_varena_bytes = (VkDeviceSize)*bytes;
++    VK_LOG("vertex cache arena: %llu MB\n", (unsigned long long)(*bytes >> 20));
++    return s_varena.ptr;
++}
++
++/* Offset of `p .. p+n` in the arena, or -1 when it is not inside. */
++static VkDeviceSize vk_varena_offset(const void* p, VkDeviceSize n)
++{
++    if (!s_varena.buf) return (VkDeviceSize)-1;
++    const u8* b = (const u8*)s_varena.ptr;
++    const u8* q = (const u8*)p;
++    if (q < b || q + n > b + s_varena_bytes) return (VkDeviceSize)-1;
++    return (VkDeviceSize)(q - b);
++}
++
+ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                         u32 stride, const u32* indices, u32 index_count)
+ {
+@@ -4950,7 +4985,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     VkDescriptorSet set = VK_NULL_HANDLE;
+     const u32 vsb = s_e2.vs_bytes ? s_e2.vs_bytes : 16u, psb = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
+     int merge = 0;   /* PS3RECOMP_VK_RP_MERGE: this draw continues the open pass */
+-    int batched = vk_eb_on() && vbytes <= VK_EB_VB_BYTES && ibytes <= VK_EB_IB_BYTES;
++    /* Vertices already in the cache arena are bound in place. */
++    const VkDeviceSize aoff = vk_varena_offset(vertices, vbytes);
++    const int in_arena = aoff != (VkDeviceSize)-1;
++    int batched = vk_eb_on() && (in_arena || vbytes <= VK_EB_VB_BYTES) && ibytes <= VK_EB_IB_BYTES;
+     /* The unbound-unit dummies are made on first use, which submits and may
+      * flush a batch: before any slice, and before either path records. */
+     if (P->cube_mask && !vk_eng_dummy_cube_view()) return;
+@@ -4961,7 +4999,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+          * batch (which empties them all) and the draw takes its slices again. */
+         for (int tries = 0; tries < 2; tries++) {
+             VkDeviceSize vh = s_eb.vb_head, ih = s_eb.ib_head, uh = s_eb.ub_head;
+-            voff = vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, 16u);
++            voff = in_arena ? 0 : vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, 16u);
+             ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
+             const VkDeviceSize uvs = vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
+             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
+@@ -4987,9 +5025,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         if (batched && !set) batched = 0;
+     }
+     if (batched) {
+-        memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
++        if (in_arena) { vbuf = s_varena.buf; voff = aoff; }
++        else { memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes); vbuf = s_eb.vb.buf; }
+         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
+-        vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
++        ibuf = s_eb.ib.buf;
+         if (!s_eb_pending && vk_begin_batch()) return;
+         /* Continue the open pass (PS3RECOMP_VK_RP_MERGE) unless this draw
+          * samples one of its own targets. */
+@@ -5006,13 +5045,16 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         if (!merge) vk_cmd_after_everything(s_vk.cmd);
+     } else {
+         if (s_eb_pending) vk_eng_flush();
+-        if (vk_ensure_vertex_buffer(vbytes)) return;
+-        memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
++        if (!in_arena) {
++            if (vk_ensure_vertex_buffer(vbytes)) return;
++            memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
++        }
+         if (ibytes) {
+             if (vk_eng_ensure_indices(ibytes)) return;
+             memcpy(s_e2.indices.ptr, indices, (size_t)ibytes);
+         }
+-        vbuf = s_vk.vertices.buf; ibuf = s_e2.indices.buf; voff = ioff = 0;
++        vbuf = in_arena ? s_varena.buf : s_vk.vertices.buf; ibuf = s_e2.indices.buf;
++        voff = in_arena ? aoff : 0; ioff = 0;
+         if (!vk_eng_ucpu()) return;
+         memcpy(s_g.ubo.ptr, s_e2.ucpu, vsb);
+         memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_e2.ucpu + s_g.ps_off, psb);
+@@ -5221,6 +5263,7 @@ static rsx_draw_backend s_vk_engine_backend = {
+     .readback             = vk_eng_readback,
+     .depth_readback       = vk_eng_depth_readback,
+     .color_target_write   = vk_eng_color_target_write,
++    .vertex_arena         = vk_eng_vertex_arena,
+     /* Every draw and every upload submits and waits, so an upload runs after
+      * each earlier draw that sampled the old bytes has completed. */
+     .texture_upload_ordered = 1,
+diff --git a/libs/video/tests/test_vertex_cache.c b/libs/video/tests/test_vertex_cache.c
+new file mode 100644
+index 00000000..ff863877
+--- /dev/null
++++ b/libs/video/tests/test_vertex_cache.c
+@@ -0,0 +1,287 @@
++/* rsx_vertex_cache.h (opt-in PS3RECOMP_VTX_CACHE=1):
++ *  - lookup hits only on the same key, source hash and size; a changed source
++ *    drops the entry (stale) and misses;
++ *  - least recently used entries go first, under both the entry and the byte
++ *    bound; an entry over a quarter of the budget is refused;
++ *  - the range hash covers the union of overlapping ranges, and changes with
++ *    any byte inside them;
++ *  - coverage, the property the cache's correctness rests on: for random
++ *    fetch plans (every vertex type, strides, offsets, frequency dividers,
++ *    INLINE_ARRAY streams) the ranges the engine hashes (each enabled
++ *    attribute's stable range) contain every guest byte rsx_vertex_fetch_many
++ *    reads: changing a byte outside them never changes the fetched vertices,
++ *    and changing a byte inside them changes the source hash;
++ *  - arena mode: entries are stored inside the arena; segments fill in turn,
++ *    the least recently used one is recycled next, its entries dropped, and
++ *    the drain runs before a segment that was ever used is rewritten (never
++ *    for a fresh one); no live entry overlaps the bytes being rewritten.
++ * Synthetic data only.
++ * Build: cc -std=gnu17 -O2 -I include -I libs/video libs/video/tests/test_vertex_cache.c \
++ *          libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c */
++#include "rsx_vertex_compact.h"
++#include "rsx_vertex_formats.h"
++#include "rsx_vertex_cache.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; if (failures < 30) fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++static uint64_t rng = 0x9E3779B97F4A7C15ull;
++static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
++
++enum { GUEST = 1 << 14 };
++static uint8_t guest[2][GUEST];
++static const u8* guest_ptr(void* user, u32 location, u32 offset, u32 min_bytes)
++{
++    (void)user;
++    if ((u64)offset + min_bytes > GUEST) return NULL;
++    return guest[location & 1u] + offset;
++}
++
++static void test_cache(void)
++{
++    rsx_vcache c;
++    T(rsx_vcache_init(&c, 4, 4096), "init");
++    uint8_t a[256], b[256];
++    for (int i = 0; i < 256; i++) a[i] = (uint8_t)i, b[i] = (uint8_t)(255 - i);
++
++    T(!rsx_vcache_lookup(&c, 1, 10, 256) && c.misses == 1, "empty cache misses");
++    T(rsx_vcache_insert(&c, 1, 10, a, 256), "insert");
++    const uint8_t* h = rsx_vcache_lookup(&c, 1, 10, 256);
++    T(h && !memcmp(h, a, 256) && h != a, "hit returns a copy of the stored bytes");
++    T(!rsx_vcache_lookup(&c, 1, 10, 128), "a different size misses");
++    T(c.stale == 1 && c.count == 0, "a size mismatch drops the entry");
++    T(rsx_vcache_insert(&c, 1, 10, a, 256), "insert again");
++    T(!rsx_vcache_lookup(&c, 1, 11, 256) && c.stale == 2 && c.count == 0, "a changed source drops the entry");
++    T(!rsx_vcache_lookup(&c, 1, 10, 256), "a dropped entry stays gone");
++
++    /* Entry bound 4: inserting a fifth evicts the least recently used. */
++    for (uint64_t k = 1; k <= 4; k++) T(rsx_vcache_insert(&c, k, k, a, 64), "fill");
++    T(rsx_vcache_lookup(&c, 1, 1, 64) != NULL, "touch key 1");
++    T(rsx_vcache_insert(&c, 5, 5, b, 64), "fifth insert");
++    T(c.count == 4 && c.evicted == 1, "one eviction at the entry bound");
++    T(!rsx_vcache_lookup(&c, 2, 2, 64), "the least recently used (2) went");
++    T(rsx_vcache_lookup(&c, 1, 1, 64) && rsx_vcache_lookup(&c, 5, 5, 64), "recent keys stay");
++
++    /* Re-insert of an existing key replaces it. */
++    T(rsx_vcache_insert(&c, 5, 6, a, 64), "replace key 5");
++    h = rsx_vcache_lookup(&c, 5, 6, 64);
++    T(h && !memcmp(h, a, 64), "replacement holds the new bytes");
++
++    /* Byte bound 4096, quarter 1024. */
++    T(!rsx_vcache_insert(&c, 9, 9, a, 1025) && c.refused == 1, "over a quarter of the budget is refused");
++    rsx_vcache_destroy(&c);
++
++    T(rsx_vcache_init(&c, 64, 4096), "init 2");
++    static uint8_t big[1024];
++    for (uint64_t k = 1; k <= 4; k++) T(rsx_vcache_insert(&c, k, k, big, 1024), "fill bytes");
++    T(c.bytes == 4096, "budget full");
++    T(rsx_vcache_insert(&c, 10, 10, big, 100), "insert past the byte bound");
++    T(c.bytes <= 4096 && !rsx_vcache_lookup(&c, 1, 1, 1024) && rsx_vcache_lookup(&c, 4, 4, 1024),
++      "byte bound evicts the oldest");
++
++    /* Many keys through a small table: links stay consistent. */
++    for (uint64_t k = 100; k < 5000; k++) {
++        rsx_vcache_insert(&c, k * 0x10001ull, k, a, 32);
++        if (k % 7 == 0) rsx_vcache_lookup(&c, (k - 3) * 0x10001ull, k - 3, 32);
++        if (k % 11 == 0) rsx_vcache_lookup(&c, (k - 1) * 0x10001ull, 0, 32);   /* stale */
++    }
++    uint32_t n = 0, bytes = 0;
++    for (uint32_t i = c.newest; i != RSX_VCACHE_NIL && n <= c.cap; i = c.e[i].older) n++, bytes += c.e[i].bytes;
++    T(n == c.count && bytes == c.bytes && c.count <= 64, "LRU list matches count and bytes after churn");
++    rsx_vcache_destroy(&c);
++}
++
++static void test_ranges(void)
++{
++    static uint8_t buf[4096];
++    for (int i = 0; i < 4096; i++) buf[i] = (uint8_t)rnd();
++    rsx_vcache_range r1[3] = { { buf + 100, 400 }, { buf + 0, 200 }, { buf + 450, 50 } };
++    rsx_vcache_range r2[1] = { { buf + 0, 500 } };
++    T(rsx_vcache_hash_ranges(r1, 3, 7) == rsx_vcache_hash_ranges(r2, 1, 7), "overlapping ranges hash as their union");
++    rsx_vcache_range r3[2] = { { buf + 0, 200 }, { buf + 300, 100 } };
++    rsx_vcache_range r4[1] = { { buf + 0, 400 } };
++    T(rsx_vcache_hash_ranges(r3, 2, 7) != rsx_vcache_hash_ranges(r4, 1, 7), "a gap is not hashed");
++    int all = 1;
++    for (int i = 0; i < 500; i++) {
++        rsx_vcache_range q[1] = { { buf, 500 } };
++        const uint64_t h0 = rsx_vcache_hash_ranges(q, 1, 7);
++        buf[i] ^= (uint8_t)(1u << (i & 7));
++        rsx_vcache_range q2[1] = { { buf, 500 } };
++        if (rsx_vcache_hash_ranges(q2, 1, 7) == h0) all = 0;
++        buf[i] ^= (uint8_t)(1u << (i & 7));
++    }
++    T(all, "every single-bit change in a range changes the hash");
++    T(rsx_vcache_hash(buf, 33, 1) != rsx_vcache_hash(buf, 32, 1), "length is hashed");
++}
++
++/* What the engine hashes (eng_vcache_keys): each enabled slot's stable range;
++ * not cacheable when an enabled attribute has none. */
++static unsigned engine_ranges(const rsx_vertex_fetch_plan* p, rsx_vcache_range* r, int* cacheable)
++{
++    unsigned n = 0;
++    *cacheable = 1;
++    for (u32 slot = 0; slot < p->layout.count; slot++) {
++        const rsx_vertex_fetch_attr* a = &p->attr[p->layout.attrs[slot]];
++        if (!a->desc.type || !a->desc.size) continue;
++        if (!a->stable_base || !a->elem_size) { *cacheable = 0; return 0; }
++        r[n].p = a->stable_base;
++        r[n].n = (size_t)(a->stable_last - a->stable_first) * a->stride + a->elem_size;
++        n++;
++    }
++    return n;
++}
++
++static void random_plan(rsx_vertex_fetch_plan* plan, const u8* inl, u32 inl_bytes)
++{
++    memset(plan, 0, sizeof *plan);
++    rsx_vertex_layout_plan_init(&plan->layout, (rnd() & 0xFFFFu) | 1u);
++    plan->divider_mask = rnd() & 0xFFFFu;
++    plan->guest_ptr = guest_ptr;
++    u32 packed = 0;
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++        rsx_vertex_fetch_attr* f = &plan->attr[a];
++        const u32 r = rnd() % 16;
++        f->desc.type = r < 6 ? RSX_VTX_TYPE_FLOAT : r < 7 ? 0 : 1 + rnd() % 7;
++        f->desc.size = 1 + rnd() % 4;
++        f->elem_size = rsx_vertex_attrib_size(f->desc.type, f->desc.size);
++        f->desc.stride = (rnd() % 4 == 0) ? 0 : f->elem_size + (rnd() % 3) * 4u;
++        f->stride = f->desc.stride ? f->desc.stride : f->elem_size;
++        f->desc.frequency = (rnd() % 6 == 0) ? 1 + rnd() % 3 : 0;
++        f->desc.offset = rnd() % 2048u;
++        f->desc.location = rnd() & 1u;
++        f->default_value[3] = 1.0f;
++    }
++    if (inl) {
++        for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++            plan->inline_off[a] = packed;
++            if (plan->attr[a].desc.type && plan->attr[a].desc.size) packed += plan->attr[a].elem_size;
++        }
++        plan->inline_stride = packed ? packed : 16u;
++        plan->inline_data = inl;
++        plan->inline_bytes = inl_bytes;
++    }
++}
++
++static int in_ranges(const rsx_vcache_range* r, unsigned n, const uint8_t* p)
++{
++    for (unsigned i = 0; i < n; i++) if (p >= r[i].p && p < r[i].p + r[i].n) return 1;
++    return 0;
++}
++
++static void test_coverage(void)
++{
++    static uint8_t inl[4096];
++    static u8 out0[64 * 16 * 16], out1[64 * 16 * 16];
++    int plans = 0, cacheable_plans = 0, outside_ok = 1, inside_ok = 1, outside_tested = 0, inside_tested = 0;
++    for (int it = 0; it < 400; it++) {
++        for (int l = 0; l < 2; l++) for (int i = 0; i < GUEST; i++) guest[l][i] = (uint8_t)rnd();
++        for (int i = 0; i < 4096; i++) inl[i] = (uint8_t)rnd();
++        const int use_inline = it % 4 == 3;
++        rsx_vertex_fetch_plan plan;
++        random_plan(&plan, use_inline ? inl : NULL, 64u * 40u);
++        rsx_vertex_ref refs[64];
++        const u32 count = 1 + rnd() % 64;
++        const u32 base = rnd() % 4 == 0 ? rnd() % 32 : 0;
++        for (u32 i = 0; i < count; i++) {
++            refs[i].vertex_id = rnd() % (use_inline ? 40u : 64u);
++            refs[i].base_index = use_inline ? 0 : base;
++        }
++        rsx_vertex_fetch_plan_prepare(&plan, refs, count);
++        rsx_vcache_range r[RSX_DSP_NUM_VERTEX_ATTR];
++        int cacheable;
++        const unsigned nr = engine_ranges(&plan, r, &cacheable);
++        plans++;
++        if (!cacheable) continue;
++        cacheable_plans++;
++        const size_t bytes = (size_t)count * plan.layout.stride;
++        if (!rsx_vertex_fetch_many(&plan, refs, count, out0)) continue;
++        rsx_vcache_range rc[RSX_DSP_NUM_VERTEX_ATTR];
++        memcpy(rc, r, sizeof r);
++        const uint64_t src0 = rsx_vcache_hash_ranges(rc, nr, 3);
++
++        /* 300 random bytes of both locations and the inline stream. */
++        for (int k = 0; k < 300; k++) {
++            uint8_t* p = (k % 3 == 2) ? inl + rnd() % 4096u : guest[rnd() & 1u] + rnd() % GUEST;
++            const uint8_t old = *p;
++            *p ^= (uint8_t)(1u + rnd() % 255u);
++            if (in_ranges(r, nr, p)) {
++                memcpy(rc, r, sizeof r);
++                inside_tested++;
++                if (rsx_vcache_hash_ranges(rc, nr, 3) == src0) inside_ok = 0;
++            } else {
++                outside_tested++;
++                if (rsx_vertex_fetch_many(&plan, refs, count, out1) && memcmp(out0, out1, bytes)) {
++                    outside_ok = 0;
++                    if (failures < 30) fprintf(stderr, "  plan %d: a byte outside the hashed ranges changed the output\n", it);
++                }
++            }
++            *p = old;
++        }
++    }
++    T(cacheable_plans > plans / 2, "most random plans are cacheable");
++    T(outside_tested > 10000 && inside_tested > 1000, "enough bytes tested on both sides");
++    T(outside_ok, "no byte outside the hashed ranges changes the fetched vertices");
++    T(inside_ok, "every byte inside the hashed ranges changes the source hash");
++    printf("coverage: %d plans, %d cacheable, %d outside / %d inside bytes tested\n",
++           plans, cacheable_plans, outside_tested, inside_tested);
++}
++
++static int drains;
++static void count_drain(void* u) { (void)u; drains++; }
++
++static void test_arena(void)
++{
++    enum { AB = 8 * 4096 };
++    static uint8_t arena[AB];
++    static uint8_t blk[1024];
++    rsx_vcache c;
++    T(rsx_vcache_init(&c, 256, 1u << 20), "arena init");
++    T(rsx_vcache_set_arena(&c, arena, AB, 8, count_drain, NULL), "set arena");
++    T(c.seg_bytes == 4096 && c.budget == 4u * 4096u, "8 segments of 4 KB, budget capped to the quarter rule");
++    T(!rsx_vcache_insert(&c, 1, 1, blk, 4097), "an entry larger than a segment is refused");
++
++    /* 4 entries of 1 KB fill segment 0; the fifth opens a fresh segment: no drain. */
++    c.now = 1;
++    const uint8_t* p[16];
++    for (int i = 0; i < 5; i++) {
++        memset(blk, i, sizeof blk);
++        p[i] = rsx_vcache_insert(&c, 100 + (uint64_t)i, (uint64_t)i, blk, 1024);
++    }
++    T(p[0] == arena && p[4] >= arena + 4096 && p[4] < arena + AB, "entries live inside the arena");
++    T(drains == 0, "a fresh segment needs no drain");
++    T(rsx_vcache_lookup(&c, 100, 0, 1024) == p[0] && p[0][0] == 0, "hit returns the arena copy");
++
++    /* Fill all 8 segments (32 entries), touching segment 0's key 100 last, so
++     * segment 1 is the least recently used when the ninth segment is needed. */
++    for (int i = 5; i < 32; i++) { c.now = 2 + (uint32_t)i; rsx_vcache_insert(&c, 100 + (uint64_t)i, (uint64_t)i, blk, 1024); }
++    T(drains == 0 && c.recycled == 7, "seven fresh segments opened, none drained");
++    c.now = 100;
++    T(rsx_vcache_lookup(&c, 100, 0, 1024) != NULL, "touch segment 0");
++    c.now = 101;
++    const uint8_t* q = rsx_vcache_insert(&c, 500, 5, blk, 1024);
++    T(drains == 1, "rewriting a used segment drains first");
++    T(q == arena + 4096, "the least recently used segment (1) is the one recycled");
++    T(!rsx_vcache_lookup(&c, 104, 4, 1024) && !rsx_vcache_lookup(&c, 107, 7, 1024), "its entries are dropped");
++    T(rsx_vcache_lookup(&c, 100, 0, 1024) != NULL, "the recently used segment keeps its entries");
++    int overlap = 0;
++    for (uint32_t i = 0; i < c.cap; i++)
++        if (c.e[i].live && c.e[i].data != q && c.e[i].data < q + 1024 && c.e[i].data + c.e[i].bytes > q) overlap = 1;
++    T(!overlap, "no live entry overlaps the rewritten bytes");
++
++    /* A stale entry in the arena is dropped without freeing arena memory. */
++    T(!rsx_vcache_lookup(&c, 500, 6, 1024) && c.stale == 1, "stale arena entry dropped");
++    rsx_vcache_destroy(&c);
++}
++
++int main(void)
++{
++    test_cache();
++    test_ranges();
++    test_coverage();
++    test_arena();
++    printf("vertex cache checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vertex_cmp_fast.c b/libs/video/tests/test_vertex_cmp_fast.c
+new file mode 100644
+index 00000000..793e945e
+--- /dev/null
++++ b/libs/video/tests/test_vertex_cmp_fast.c
+@@ -0,0 +1,65 @@
++/* PS3RECOMP_VTX_CMP_FAST=1: CMP32 (11:11:10 packed) vertices in
++ * rsx_vertex_fetch_many's stable-range loop decode bit-for-bit like
++ * rsx_vertex_decode_element on the same bytes, for sizes 3 and 4, over random
++ * words and every component's extremes and sign boundary. Synthetic only.
++ * Build: as test_vertex_fetch_plan.c in the CI. */
++#include "rsx_vertex_compact.h"
++#include "rsx_vertex_formats.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int checks, failures;
++#define T(c, ...) do { checks++; if (!(c)) { failures++; if (failures < 10) { fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } } while (0)
++
++enum { N = 4096, GUEST = N * 4 + 256 };
++static u8 guest[GUEST];
++static const u8* guest_ptr(void* user, u32 location, u32 offset, u32 min_bytes)
++{
++    (void)user; (void)location;
++    if ((u64)offset + min_bytes > GUEST) return NULL;
++    return guest + offset;
++}
++static u32 rng = 0x1234567u;
++static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++
++int main(void)
++{
++    setenv("PS3RECOMP_VTX_CMP_FAST", "1", 1);
++    /* Words: extremes and sign edges of each field, then random. */
++    static const u32 fx[] = { 0x000, 0x001, 0x3FF, 0x400, 0x401, 0x7FF };
++    static const u32 fz[] = { 0x000, 0x001, 0x1FF, 0x200, 0x201, 0x3FF };
++    u32 n = 0;
++    for (u32 a = 0; a < 6; a++) for (u32 b = 0; b < 6; b++) for (u32 c = 0; c < 6; c++) {
++        const u32 w = fx[a] | (fx[b] << 11) | (fz[c] << 22);
++        guest[n * 4] = (u8)(w >> 24); guest[n * 4 + 1] = (u8)(w >> 16); guest[n * 4 + 2] = (u8)(w >> 8); guest[n * 4 + 3] = (u8)w;
++        n++;
++    }
++    for (; n < N; n++) { const u32 w = rnd(); guest[n * 4] = (u8)(w >> 24); guest[n * 4 + 1] = (u8)(w >> 16); guest[n * 4 + 2] = (u8)(w >> 8); guest[n * 4 + 3] = (u8)w; }
++
++    static rsx_vertex_ref refs[N];
++    for (u32 v = 0; v < N; v++) { refs[v].vertex_id = v; refs[v].base_index = 0; }
++    for (u32 size = 3; size <= 4; size++) {
++        rsx_vertex_fetch_plan plan; memset(&plan, 0, sizeof plan);
++        rsx_vertex_layout_plan_init(&plan.layout, 1u << 2);
++        plan.guest_ptr = guest_ptr;
++        rsx_vertex_fetch_attr* f = &plan.attr[2];
++        f->desc.type = RSX_VTX_TYPE_CMP32; f->desc.size = size; f->desc.stride = 4;
++        f->desc.location = 0; f->desc.offset = 0;
++        f->elem_size = rsx_vertex_attrib_size(f->desc.type, f->desc.size);
++        f->stride = 4;
++        rsx_vertex_fetch_plan_prepare(&plan, refs, N);
++        T(plan.attr[2].stable_base != NULL, "size %u: the stable range is used", size);
++        static float out[N * 4];
++        T(rsx_vertex_fetch_many(&plan, refs, N, (u8*)out), "size %u: fetch_many succeeds", size);
++        int same = 1; u32 bad = 0;
++        for (u32 v = 0; v < N && same; v++) {
++            float want[4];
++            rsx_vertex_decode_element(RSX_VTX_TYPE_CMP32, size, guest + v * 4, want);
++            if (memcmp(want, out + v * (plan.layout.stride / 4), sizeof want) != 0) { same = 0; bad = v; }
++        }
++        T(same, "size %u: every vertex equals the per-element decode (first mismatch at %u)", size, bad);
++    }
++    printf("vertex cmp fast checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vertex_repeat.c b/libs/video/tests/test_vertex_repeat.c
+new file mode 100644
+index 00000000..4b94a1b2
+--- /dev/null
++++ b/libs/video/tests/test_vertex_repeat.c
+@@ -0,0 +1,75 @@
++/* rsx_vertex_repeat.h: draws are classified against the previous frame as
++ * repeat (same key and content), changed (same key, new content) or fresh
++ * (key not drawn last frame); a frame older than the previous one is
++ * forgotten; a key drawn twice in one frame keeps its first content; a full
++ * table stops remembering instead of looping. Synthetic data only.
++ * Build: cc -std=gnu17 -I libs/video libs/video/tests/test_vertex_repeat.c */
++#include "rsx_vertex_repeat.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++int main(void)
++{
++    rsx_vrep* r = (rsx_vrep*)malloc(sizeof *r);
++    if (!r) return 1;
++    rsx_vrep_init(r);
++
++    unsigned char a[64], b[64];
++    for (int i = 0; i < 64; i++) a[i] = b[i] = (unsigned char)i;
++    const uint64_t ha = rsx_vrep_hash(a, sizeof a, 1);
++    b[63] ^= 1;
++    T(rsx_vrep_hash(b, sizeof b, 1) != ha, "a one-byte change at the end changes the hash");
++    b[63] ^= 1; b[0] ^= 0x80;
++    T(rsx_vrep_hash(b, sizeof b, 1) != ha, "a one-byte change at the start changes the hash");
++    b[0] ^= 0x80; b[30] ^= 4;
++    T(rsx_vrep_hash(b, sizeof b, 1) != ha, "a one-byte change in the middle changes the hash");
++    b[30] ^= 4;
++    T(rsx_vrep_hash(b, sizeof b, 1) == ha, "identical bytes hash the same");
++    T(rsx_vrep_hash(a, 63, 1) != rsx_vrep_hash(a, 64, 1), "length is part of the hash");
++
++    /* Frame 1: everything fresh. */
++    T(rsx_vrep_record(r, 10, 100, 64) == RSX_VREP_FRESH, "first frame: fresh");
++    T(rsx_vrep_record(r, 11, 200, 32) == RSX_VREP_FRESH, "first frame: second key fresh");
++    T(rsx_vrep_record(r, 10, 999, 64) == RSX_VREP_FRESH, "same key again in the same frame is still fresh");
++
++    /* Frame 2: key 10 repeats with its first content, 11 changed, 12 new. */
++    rsx_vrep_next_frame(r);
++    T(rsx_vrep_record(r, 10, 100, 64) == RSX_VREP_REPEAT, "key 10 repeats with its first content");
++    T(rsx_vrep_record(r, 11, 201, 32) == RSX_VREP_CHANGED, "key 11 content changed");
++    T(rsx_vrep_record(r, 12, 300, 16) == RSX_VREP_FRESH, "key 12 new");
++    T(r->draws[RSX_VREP_REPEAT] == 1 && r->bytes[RSX_VREP_REPEAT] == 64, "repeat counted with its bytes");
++    T(r->draws[RSX_VREP_CHANGED] == 1 && r->bytes[RSX_VREP_CHANGED] == 32, "changed counted with its bytes");
++    T(r->draws[RSX_VREP_FRESH] == 4 && r->bytes[RSX_VREP_FRESH] == 64 + 32 + 64 + 16, "fresh counted with its bytes");
++
++    /* Frame 3 compares with frame 2 only: 11 now holds 201. */
++    rsx_vrep_next_frame(r);
++    T(rsx_vrep_record(r, 11, 201, 32) == RSX_VREP_REPEAT, "frame 3 compares with frame 2's content");
++    /* Frame 4: key 10 was last drawn in frame 2, two frames ago -> fresh. */
++    rsx_vrep_next_frame(r);
++    T(rsx_vrep_record(r, 10, 100, 64) == RSX_VREP_FRESH, "a key from two frames ago is forgotten");
++
++    /* Many frames: generation tags keep old tables from leaking through. */
++    for (int f = 0; f < 1000; f++) {
++        rsx_vrep_next_frame(r);
++        rsx_vrep_record(r, 5000 + (uint64_t)f, 1, 1);
++    }
++    rsx_vrep_next_frame(r);
++    T(rsx_vrep_record(r, 5000 + 998, 1, 1) == RSX_VREP_FRESH, "a key from many frames ago is fresh");
++    T(rsx_vrep_record(r, 5000 + 999, 1, 1) == RSX_VREP_REPEAT, "the previous frame's key repeats after many frames");
++
++    /* Overfull frame: stops remembering, never hangs, never misreports. */
++    rsx_vrep_next_frame(r);
++    r->dropped = 0;
++    for (uint64_t k = 0; k < RSX_VREP_SLOTS; k++) rsx_vrep_record(r, 0x100000 + k * 7919u, k, 1);
++    T(r->dropped > 0, "an overfull frame drops records");
++    rsx_vrep_next_frame(r);
++    T(rsx_vrep_record(r, 0x100000, 0, 1) == RSX_VREP_REPEAT, "an early key of the overfull frame is remembered");
++    T(rsx_vrep_record(r, 0x100000, 0, 1) != RSX_VREP_CHANGED, "lookup in a half-full table terminates");
++
++    printf("vertex repeat checks=%d failures=%d\n", checks, failures);
++    free(r);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vulkan_vertex_arena.c b/libs/video/tests/test_vulkan_vertex_arena.c
+new file mode 100644
+index 00000000..1ee8769b
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_vertex_arena.c
+@@ -0,0 +1,131 @@
++/* Vulkan vertex cache arena (rsx_draw_backend.vertex_arena, PS3RECOMP_VTX_CACHE):
++ *  - one coherent buffer, returned again on a second call;
++ *  - a draw whose vertices lie inside it binds it in place, and renders
++ *    exactly like a draw from host memory (copied into a ring), batched
++ *    (with async flush) and unbatched (VK_DRAW_BATCH=0), indexed or not;
++ *  - after submit_and_wait the engine may rewrite arena bytes without
++ *    changing what was drawn from them;
++ *  - the arena is released with the batch rings.
++ * Needs a Vulkan device (lavapipe in CI); skips without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, ...) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static const char* VS =
++    "struct VSIn { float4 a0 : ATTR0; float4 a1 : ATTR1; };\n"
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.a0.xy, 0.5, 1.0); o.col = i.a1; return o; }\n";
++static const char* PS =
++    "struct VSOut { float4 pos : SV_Position; float4 col : TEXCOORD0; };\n"
++    "float4 main(VSOut i) : SV_Target0 { return i.col; }\n";
++
++enum { STRIPS = 48, W = STRIPS * 2, H = 8 };
++
++static void quad(float* v, float r, float g, float b)
++{
++    static const float p[6][2] = { {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1} };
++    for (int i = 0; i < 6; i++) {
++        float* o = v + i * 8;
++        o[0] = p[i][0]; o[1] = p[i][1]; o[2] = 0; o[3] = 1; o[4] = r; o[5] = g; o[6] = b; o[7] = 1;
++    }
++}
++static u8 strip_r(u32 i) { return (u8)((i * 37u) & 255u); }
++static u8 strip_g(u32 i) { return (u8)((i * 91u + 13u) & 255u); }
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    if (!getenv("VK_DRAW_BATCH")) setenv("VK_DRAW_BATCH", "1", 1);   /* VK_DRAW_BATCH=0: the unbatched path */
++    setenv("VK_DRAW_BATCH_MAX", "4", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    setenv("PS3RECOMP_VK_ASYNC_FLUSH", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "vertex arena synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    const int batch = vk_eb_on();
++    const u32 a = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    rsx_be_render_state rs; memset(&rs, 0, sizeof rs); rs.color_mask = 0xFFFFFFFFu;
++    rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp); lp.mask = 3; lp.stride = 32; lp.count = 2;
++    const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
++    u64 bytes = 1u << 20;
++    u8* arena = (u8*)vk_eng_vertex_arena(NULL, &bytes);
++    CHECK(a && pipe && arena && bytes == (1u << 20), "target, pipeline and a 1 MB arena");
++    if (!(a && pipe && arena)) { printf("vertex arena checks=%d failures=%d\n", checks, failures); return 1; }
++    u64 again = 123;
++    CHECK(vk_eng_vertex_arena(NULL, &again) == arena && again == bytes, "a second call returns the same arena");
++    CHECK(vk_varena_offset(arena + 256, 192) == 256 && vk_varena_offset(arena + bytes - 100, 192) == (VkDeviceSize)-1 &&
++          vk_varena_offset(arena - 1, 4) == (VkDeviceSize)-1, "offsets inside, straddling and before the arena");
++
++    const float black[4] = { 0, 0, 0, 1 };
++    static float v[STRIPS][48];
++    static u8 out[W * H * 4];
++    vk_eng_clear_color(NULL, a, black);
++    vk_eng_bind_pipeline(NULL, pipe);
++    vk_eng_set_scissor(NULL, 0, 0, W, H);
++    vk_eng_bind_targets(NULL, &a, 1, 0);
++    /* Even strips from the arena (bound in place), odd ones from host memory (copied). */
++    for (u32 i = 0; i < STRIPS; i++) {
++        quad(v[i], strip_r(i) / 255.0f, strip_g(i) / 255.0f, 1.0f);
++        const void* src = v[i];
++        if (!(i & 1u)) { memcpy(arena + (size_t)i * 256u, v[i], sizeof v[i]); src = arena + (size_t)i * 256u; }
++        vk_eng_set_viewport(NULL, (float)(i * 2u), 0, 2, H);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, src, 6, 32, NULL, 0);
++    }
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    int ok = 1;
++    for (u32 i = 0; i < STRIPS; i++)
++        for (u32 y = 0; y < H; y++)
++            for (u32 x = i * 2u; x < i * 2u + 2u; x++) {
++                const u8* q = out + (y * W + x) * 4;
++                ok &= q[0] == strip_r(i) && q[1] == strip_g(i) && q[2] == 255;
++            }
++    CHECK(ok, "arena and copied strips all have their colours (%s)", batch ? "batched" : "unbatched");
++
++    /* Indexed draw from the arena. */
++    static const u32 idx[6] = { 0, 1, 2, 3, 4, 5 };
++    quad(v[0], 0.0f, 1.0f, 0.0f);
++    memcpy(arena + 65536u, v[0], sizeof v[0]);
++    vk_eng_set_viewport(NULL, 0, 0, 2, H);
++    vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, arena + 65536u, 6, 32, idx, 6);
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    CHECK(out[0] == 0 && out[1] == 255 && out[2] == 0, "indexed draw from the arena");
++
++    /* The engine's contract: after submit_and_wait the arena may be rewritten.
++     * Draw strips from the arena, drain, overwrite those bytes with another
++     * colour and draw elsewhere: the first strips keep the colour they were
++     * drawn with. */
++    for (u32 i = 2; i < 10; i++) {
++        quad(v[i], 1.0f, 0.0f, 0.0f);
++        memcpy(arena + (size_t)i * 256u, v[i], sizeof v[i]);
++        vk_eng_set_viewport(NULL, (float)(i * 2u), 0, 2, H);
++        vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, arena + (size_t)i * 256u, 6, 32, NULL, 0);
++    }
++    vk_eng_submit_and_wait(NULL, 0);
++    CHECK(!s_eb_pending && !s_af.busy, "submit_and_wait leaves nothing in flight");
++    for (u32 i = 2; i < 10; i++) { quad(v[i], 0.0f, 0.0f, 1.0f); memcpy(arena + (size_t)i * 256u, v[i], sizeof v[i]); }
++    vk_eng_readback(NULL, a, 0, 0, W, H, out, W * 4);
++    ok = 1;
++    for (u32 i = 2; i < 10; i++) { const u8* q = out + (i * 2u) * 4; ok &= q[0] == 255 && q[1] == 0 && q[2] == 0; }
++    CHECK(ok, "strips drawn before the drain keep their colour after the arena is rewritten");
++
++    vk_eb_release();
++    CHECK(!s_varena.buf && !s_varena_bytes, "the arena is released with the batch rings");
++    printf("vertex arena checks=%d failures=%d (%s)\n", checks, failures, batch ? "batched" : "unbatched");
++    return failures ? 1 : 0;
++}
