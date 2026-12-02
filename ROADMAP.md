@@ -5,25 +5,26 @@ status table in the [README](README.md); the evidence and working log are in [NO
 into `patches/` as changes against ps3recomp, with a regression test each.
 
 ## Rendering
-0. **Match RPCS3's picture (in progress).** Brightness and sky (patch 0023) and the HUD size (patch 0024) are done;
-   next shadows, reflections, model detail and the glow (bloom), which is still missing.
+0. **Match RPCS3's picture (in progress).** Brightness and sky (0023), HUD size (0024) and shadows (0035, opt-in) are
+   done; next reflections, model detail and the glow (bloom), which is still missing.
 1. **Higher resolutions, follow-ups.** Decide whether 2× becomes the default; scale point sprites and line widths;
    check 3× and 4× on screen.
-2. **Other tracks, vehicles, weather and time of day.** So far only Kanaloa Bay in daylight has been checked.
-   Night and rain stress lighting, fog and post-processing differently.
+2. **Other tracks, vehicles, weather and time of day.** All 16 tracks race headless at 30 fps with no errors; still
+   to be checked on screen, and with night and rain, which stress lighting, fog and post-processing differently.
 3. **Split screen.** Two viewports, with scissors and post-processing per view.
 4. **Texture detail.** Check the remaining texture paths (mip uploads, detail and normal maps) once higher
    resolutions are in.
 
 ## Performance and stability
-5. **Performance (in progress).** Racing now runs at ~27 fps headless (was ~3). Next: a steady 30 fps
-   (non-blocking GPU flushes, texture-bind submits, readbacks), then 60 fps, which needs the game's own 30 fps cap
-   lifted.
-6. **Long sessions.** A full race and several races in a row without crashes, hangs or growing memory.
+5. **Performance (in progress).** A steady 30 fps on all 16 tracks with the opt-ins (37.5–41.8 fps unpaced).
+   Next: make the opt-ins the defaults after an on-screen check, find a rare 2 s hitch on Mudslide, then 60 fps,
+   which needs a patch to the game's time step.
+6. **Long sessions (in progress).** 11.5 min without a crash or hang headless, memory leak fixed (0034, opt-in);
+   still to do on screen: a full race and several races in a row.
 
 ## Gameplay (needs testing on screen)
 7. **A full race to the finish:** driving, physics, AI opponents.
-8. **Game controller** support and button mapping.
+8. **Game controller (in progress)** support and button mapping.
 9. **Festival (career) mode** progression, and trophies.
 
 ## Done
@@ -43,5 +44,9 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Race frame rate → ~27 fps: FIFO walker woken on put stores, fragment-program scan memo (0027), scene depth read as colour on the GPU (0028).
 - Opt-in, ~28 fps together: vertex range remap (0029, `PS3RECOMP_VTX_RANGE_REMAP=1`) and colour copies inside the draw batch (0030, `PS3RECOMP_VK_BATCH_COLOR_COPY=1`).
 - Opt-in asynchronous batch flushes (0031, `PS3RECOMP_VK_ASYNC_FLUSH=1`): with 0029 and 0030, ~31 fps racing headless.
+- Opt-in cross-frame vertex cache (0032) and console frame pacing by default (0033): 30 fps at real game speed.
+- Opt-in SPU context free (0034, `PS3RECOMP_SPU_CTX_FREE=1`): the ~4 MB/min memory leak in races.
+- Opt-in rect clears (0035, `PS3RECOMP_VK_RECT_CLEAR=1`): shadows; and the scene target converted on the GPU
+  (`PS3RECOMP_ENG_COLOR_REINTERPRET=1`). With `SPU_MFC_LOOKUP_CACHE=1`: a steady 30 fps on all 16 tracks.
 
 Online play is out of scope: the port runs offline.

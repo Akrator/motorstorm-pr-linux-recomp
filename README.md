@@ -31,13 +31,15 @@ race needs by default. See [NOTES.md](NOTES.md) for the evidence and working log
 | Texture sharpness | Improved | On screen; patch 0019: the game's LOD bias and 16x anisotropic filtering, default on (`PS3RECOMP_ENG_LOD_BIAS=0`, `PS3RECOMP_VK_ANISO=0` disable) |
 | Ground texture resolution | Improved | Sharper with `PS3RECOMP_RES_SCALE=2` (patch 0022); at the native 1265×711 it still looks low-resolution |
 | Driving a full race to the finish | Untested | Only the start and a few seconds of racing |
-| Other tracks, vehicles, weather and time of day | Untested | |
+| Other tracks, vehicles, weather and time of day | Works headless | All 16 tracks load and race at 29.5–30 fps paced with the opt-ins below, no errors; on-screen check pending |
+| Race shadows (near cascades were missing) | Works headless | Patch 0035, opt-in `PS3RECOMP_VK_RECT_CLEAR=1`: scissored clears no longer wipe the whole shadow atlas; bike, palm and tree shadows visible |
+| Long sessions | Works headless | 11.5 min at 30 fps with no crash or hang; a ~4 MB/min leak fixed by patch 0034, opt-in `PS3RECOMP_SPU_CTX_FREE=1` |
 | Festival (career), time trial, split screen | Untested | |
 | Audio | Works | Heard on the host (output configuration fixed in patch 0004) |
 | Game controller | Untested | Keyboard only so far |
 | Save data | Works | The character creation screen appears only on the first launch; later launches load the saved profile |
 | Race loading time | Works | About 10 s instead of 100 s in headless runs; patch 0020 (real `sys_lwcond` wake-ups), default on (`PS3RECOMP_LWCOND_WAKE=0` disables) |
-| Performance and frame rate | Improving | Headless race: ~3 → ~27 fps while racing, intro ~50 (draw batching, render-pass merging, FIFO kicks on put, fragment-program memo, depth read on the GPU; patches 0025–0028, default on). Opt-in: async batch flushes, vertex range remap, batched colour copies and a cross-frame vertex cache (patches 0029–0032: `PS3RECOMP_VK_ASYNC_FLUSH=1 PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_CACHE=1`, ~34 fps unpaced on Kanaloa Bay). Some jungle and mud tracks still dip below 30 |
+| Performance and frame rate | Improving | Headless race: ~3 → ~27 fps while racing, intro ~50 (draw batching, render-pass merging, FIFO kicks on put, fragment-program memo, depth read on the GPU; patches 0025–0028, default on). Opt-in: async batch flushes, vertex range remap, batched colour copies and a cross-frame vertex cache (patches 0029–0032: `PS3RECOMP_VK_ASYNC_FLUSH=1 PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_CACHE=1`, ~34 fps unpaced on Kanaloa Bay). With `SPU_MFC_LOOKUP_CACHE=1` and `PS3RECOMP_ENG_COLOR_REINTERPRET=1` (patch 0035) as well: 37.5–41.8 fps unpaced, a steady 30 paced on every track |
 | Frame pacing and game speed | Works | Races run at 30 fps and the race clock keeps real time, as on the console: the GPU waits at the game's vblank semaphore, every vblank reaches its handler and vblanks tick at 59.94 Hz (patch 0033; default on, `GCM_SEMA_ACQUIRE=0`, `PS3RECOMP_GCM_VBLANK_EACH=0`, `PS3RECOMP_VBLANK_EXACT=0` disable). Below 30 fps a race slows down, as on the console. 60 fps would need a patch to the game's time step |
 | Higher resolutions than 1280×720 | Works | On screen at 2× (2560×1440 internally); patch 0022, opt-in: `PS3RECOMP_RES_SCALE=2` (1–4). Shadow maps and small buffers stay at native size (`PS3RECOMP_RES_SCALE_FILTER=all` scales everything) |
 | Trophies | Untested | |

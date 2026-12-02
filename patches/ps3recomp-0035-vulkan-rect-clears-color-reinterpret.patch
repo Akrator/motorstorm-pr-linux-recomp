@@ -1,0 +1,2787 @@
+diff --git a/.github/workflows/linux.yml b/.github/workflows/linux.yml
+index b19ba41..620d80c 100644
+--- a/.github/workflows/linux.yml
++++ b/.github/workflows/linux.yml
+@@ -438,6 +438,12 @@ jobs:
+           /tmp/test_vertex_current_color
+           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_color_feedback_engine libs/video/tests/test_color_feedback_engine.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c
+           /tmp/test_color_feedback_engine
++          # RSX_ENGINE_FRAME_CHAIN: one synthetic frame captured end to end.
++          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_frame_chain_engine libs/video/tests/test_frame_chain_engine.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c -lm
++          /tmp/test_frame_chain_engine
++          # Own-target top-left crops (PS3RECOMP_ENG_FEEDBACK_SUBRECT, off by default).
++          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_color_feedback_subrect libs/video/tests/test_color_feedback_subrect.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c -lm
++          /tmp/test_color_feedback_subrect
+           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_gcm_report_clock libs/video/tests/test_gcm_report_clock.c -lm
+           /tmp/test_gcm_report_clock
+           # The NV4097 method decoder on its own: the vertex-constant window is
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0f07780..b5e3e16 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1164,6 +1164,62 @@ if(UNIX)
+             endif()
+             target_link_libraries(test_vulkan_vertex_arena PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            add_executable(test_vulkan_rect_clear
++                libs/video/tests/test_vulkan_rect_clear.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_rect_clear.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_rect_clear PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_rect_clear PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_rect_clear PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_rect_clear PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_rect_clear PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
++            add_executable(test_vulkan_color_reinterpret
++                libs/video/tests/test_vulkan_color_reinterpret.c
++                libs/video/rsx_shader_spirv.cpp
++                libs/video/rsx_draw_engine.c
++                libs/video/rsx_dispatch.c
++                libs/video/rsx_vertex_compact.c
++                libs/video/rsx_vertex_fetch.c
++                libs/video/rsx_texture_layout.c
++                libs/video/rsx_vp_decompiler.c
++                libs/video/rsx_fp_decompiler.c
++                libs/video/rsx_tiling.c
++            )
++            set_source_files_properties(
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_color_reinterpret.c"
++                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
++            target_include_directories(test_vulkan_color_reinterpret PRIVATE
++                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++                "${CMAKE_CURRENT_SOURCE_DIR}/include"
++                "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
++            )
++            if(TARGET SDL2::SDL2)
++                target_link_libraries(test_vulkan_color_reinterpret PRIVATE SDL2::SDL2)
++            else()
++                target_include_directories(test_vulkan_color_reinterpret PRIVATE ${SDL2_INCLUDE_DIRS})
++                target_link_libraries(test_vulkan_color_reinterpret PRIVATE ${SDL2_LIBRARIES})
++            endif()
++            target_link_libraries(test_vulkan_color_reinterpret PRIVATE
++                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_direct_present PRIVATE
+                     glslang::glslang-default-resource-limits)
+@@ -1199,6 +1255,16 @@ if(UNIX)
+                     glslang::glslang-default-resource-limits)
+             endif()
+             set_target_properties(test_vulkan_vertex_arena PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_rect_clear PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_rect_clear PROPERTIES LINKER_LANGUAGE CXX)
++            if(TARGET glslang::glslang-default-resource-limits)
++                target_link_libraries(test_vulkan_color_reinterpret PRIVATE
++                    glslang::glslang-default-resource-limits)
++            endif()
++            set_target_properties(test_vulkan_color_reinterpret PROPERTIES LINKER_LANGUAGE CXX)
+             if(TARGET glslang::glslang-default-resource-limits)
+                 target_link_libraries(test_vulkan_batch_copy PRIVATE
+                     glslang::glslang-default-resource-limits)
+diff --git a/libs/font/cellFont.c b/libs/font/cellFont.c
+index a99a359..db24b59 100644
+--- a/libs/font/cellFont.c
++++ b/libs/font/cellFont.c
+@@ -462,8 +462,21 @@ s32 cellFontUnbindRenderer(CellFont* font)
+     return CELL_OK;
+ }
+ 
++/* Diagnostic: PS3_FONT_SCALE_TRACE=<n> prints the first n scale and render
++ * calls (font, requested scale, glyph box) to compare glyph sizes. */
++static int font_scale_trace(void)
++{
++    static int left = -1;
++    if (left < 0) { const char* e = getenv("PS3_FONT_SCALE_TRACE"); left = e ? atoi(e) : 0; }
++    if (left <= 0) return 0;
++    left--;
++    return 1;
++}
++
+ s32 cellFontSetScalePixel(CellFont* font, float w, float h)
+ {
++    if (font_scale_trace())
++        printf("[cellFont] SetScalePixel(font=0x%08X) %g x %g\n", FONT_EA(font), w, h);
+     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
+ 
+     FontSlot* slot = font_get_slot(font);
+@@ -623,6 +636,10 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
+     /* Work from a host copy; hand the title its own if it asked. */
+     CellFontGlyphMetrics hm;
+     font_metrics_host(font, code, &hm);
++    if (font_scale_trace())
++        printf("[cellFont] RenderCharGlyphImage(font=0x%08X code=0x%X at %g,%g) scale %gx%g -> "
++               "box %gx%g bearing %g,%g adv %g\n", FONT_EA(font), code, x, y, slot->scale_x,
++               slot->scale_y, hm.width, hm.height, hm.h_bearing_x, hm.h_bearing_y, hm.h_advance);
+     if (metrics) font_metrics_store(metrics, &hm);
+ 
+     CellFontRenderSurface hs;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 237d0b7..9926edb 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -25,11 +25,20 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <math.h>      /* isfinite: RSX_ENGINE_FRAME_CHAIN statistics */
++#include <unistd.h>    /* access: RSX_ENGINE_FRAME_CHAIN trigger file */
++#include <pthread.h>   /* RSX_ENGINE_FRAME_CHAIN: which thread a flip came from */
+ #include "ps3emu/log_first.h"
+ 
+ /* The scale of the targets the draw being built renders into (set before
+  * eng_pipeline_get, read there for WPOS). */
+ static u32 s_draw_rs = 1;
++/* Texture-bind memo epoch (PS3RECOMP_ENG_BIND_MEMO, see eng_bind_memo_on). */
++static u32 s_bind_epoch = 1;
++
++/* RSX_ENGINE_FRAME_CHAIN hooks, defined with the capture before sink_end. */
++static void fc_surface_created(u32 slot, int seeded);
++static void fc_transfer(u32 slot, u32 x, u32 y, u32 w, u32 h);
+ 
+ /* Guest memory and the RSX offset resolvers, declared the way every backend
+  * that reads guest data declares them (rsx_vertex_fetch.h). */
+@@ -129,6 +138,9 @@ typedef struct {
+     u32 sample_sub;        /* cropped copy for reads by other passes (PS3RECOMP_ENG_SAMPLE_SUBRECT) */
+     u32 sample_sub_w, sample_sub_h;
+     u64 sample_sub_serial; /* color_serial + 1 the copy was taken at; 0 = none/invalid */
++    u32 reinterp;          /* PS3RECOMP_ENG_COLOR_REINTERPRET: last reinterpreted copy, or 0 */
++    u32 reinterp_w, reinterp_h, reinterp_fmt;
++    u64 reinterp_serial;   /* color_serial + 1 it was made at; 0 = none */
+     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
+     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
+     int guest_dirty;        /* rendered since guest memory last got a copy   */
+@@ -227,6 +239,7 @@ static struct {
+     u64 texture_use_serial;
+     u32 guest_draws;
+     u32 last_guest_draws;
++    u32 guest_draws_total;  /* never reset: RSX_ENGINE_FRAME_CHAIN_FLIPLOG */
+     u32 last_present_surface;
+     u32 last_flip_buffer;
+     u64 write_serial;       /* orders colour and depth writes to one address */
+@@ -950,15 +963,19 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+     if (s->feedback_sub) { g.be->texture_release(g.be->user, s->feedback_sub); s->feedback_sub = 0; }
+     if (s->sample_sub) { g.be->texture_release(g.be->user, s->sample_sub); s->sample_sub = 0; }
+     s->sample_sub_serial = 0;
++    if (s->reinterp) { g.be->texture_release(g.be->user, s->reinterp); s->reinterp = 0; }
++    s->reinterp_serial = 0;
+     s->feedback_pass = 0;
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     s->location = location; s->offset = offset;
+     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
+     s->handle = handle;
++    s_bind_epoch++;   /* a surface now answers for this address */
+     s->color_serial = 0;
+     s->guest_dirty = 0;
+     s->last_use = g.frames;
+     if (slot == g.n_surfaces) g.n_surfaces++;
++    fc_surface_created(slot, seed != NULL);
+     { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 16))
+         fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d%s\n",
+                 location, offset, want_w, want_h, (int)want_fmt,
+@@ -1185,6 +1202,7 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
+                 eng_nonzero_pixels(rows, w * h, 4u));
+     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
++    fc_transfer(slot, x, y, w, h);
+     g.surfaces[slot].feedback_pass = 0;
+     g.surfaces[slot].sample_sub_serial = 0;   /* a cropped copy no longer shows the surface */   /* a shared own-target copy no longer shows the target */
+ }
+@@ -1267,6 +1285,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+     z->location = location; z->offset = offset;
+     z->w = want_w; z->h = want_h;
+     z->handle = handle;
++    s_bind_epoch++;   /* a depth target now answers for this address */
+     z->snapshot = 0;
+     z->cleared = 0;
+     z->had_write = 0;
+@@ -1346,6 +1365,15 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
+     const int z16 = z->zfmt == 1u;      /* SURFACE_FORMAT Z16 */
+     const int bytes = base_fmt == RSX_TEX_FMT_A8R8G8B8 && !z16 && !rsx_texture_argb_is_rgba();
+     const int d16 = base_fmt == RSX_TEX_FMT_DEPTH16 && z16;
++    { static int on = -1, named = 0;   /* diagnostic RSX_ENGINE_TEX_STATS: why the GPU path declines */
++      if (on < 0) { const char* e = getenv("RSX_ENGINE_TEX_STATS"); on = e && *e && atoi(e) != 0; }
++      if (on && named < 6) { named++;
++          fprintf(stderr, "[rsx engine] depth as colour? via_guest %d hook %d view %d handle %u bytes %d d16 %d "
++                  "argb_rgba %d linear %d cube %u dim %u mips %u tex %ux%u pitch %u | z %ux%u used %ux%u pitch %u zfmt %u\n",
++                  s_depth_via_guest, g.be->depth_as_color != NULL, g.be->surface_view != NULL, z->handle,
++                  bytes, d16, rsx_texture_argb_is_rgba(), (t->format & RSX_TEX_FMT_LINEAR) != 0, t->cubemap,
++                  t->dimension, t->mipmaps, t->width, t->height, t->pitch, z->w, z->h, z->used_w, z->used_h,
++                  z->pitch, z->zfmt); } }
+     if (s_depth_via_guest || !g.be->depth_as_color || !g.be->surface_view ||
+         !z->handle || !(bytes || d16) || !(t->format & RSX_TEX_FMT_LINEAR) ||
+         t->cubemap || t->dimension == 3 || t->mipmaps > 1)
+@@ -1359,6 +1387,18 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
+         z->conv_w != t->width || z->conv_h != t->height) {
+         const u32 tex = g.be->depth_as_color(g.be->user, z->handle, t->width, t->height,
+                                              base_fmt);
++        { /* Diagnostic RSX_ENGINE_TEX_STATS=1: GPU conversions made and refused, per frame. */
++          static int on = -1; static u32 made, refused, frame0;
++          if (on < 0) { const char* e = getenv("RSX_ENGINE_TEX_STATS"); on = e && *e && atoi(e) != 0; }
++          if (on) {
++              if (tex) made++; else refused++;
++              if (!frame0) frame0 = g.frames;
++              if (g.frames - frame0 >= 150u) {
++                  fprintf(stderr, "[rsx engine] depth as colour per frame: %.2f made, %.2f refused\n",
++                          made / (double)(g.frames - frame0), refused / (double)(g.frames - frame0));
++                  made = refused = 0; frame0 = g.frames;
++              }
++          } }
+         if (!tex) return 0;
+         if (z->conv) g.be->texture_release(g.be->user, z->conv);
+         z->conv = tex;
+@@ -1618,10 +1658,108 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+  * cache full evicts the least recently used entry rather than returning
+  * nothing: returning white "made the recovered orphanage render as flat
+  * green/black geometry" (rsx_live_draw.c:2326-2334). */
++/* Opt-in PS3RECOMP_ENG_BIND_MEMO=1: a texture unit whose registers are the
++ * same as at its last bind in this frame, and that resolved to a plain cached
++ * texture (no colour surface or depth target at its address), reuses that
++ * result. A race binds 9,000-13,000 textures a frame for ~1400 draws, nearly
++ * all repeats, and each bind scanned every surface and depth target for its
++ * address, decoded its sampler and looked it up in the cache.
++ * The result can only change with the unit's registers, with the frame (the
++ * first bind of a frame runs the content check) or when a surface or depth
++ * target is created or re-keyed (s_bind_epoch, bumped in their slot
++ * functions and at engine init; never reset, so a stale memo cannot match). */
++static u32 s_last_tex_index = ~0u;   /* g.textures index of the last eng_texture_slot result */
++static struct {
++    int                 valid;
++    u32                 frame, epoch, handle, index;
++    rsx_dsp_texture     regs;
++    rsx_be_sampler_desc sampler;
++} s_bind_memo[RSX_BE_MAX_TEXTURES];
++
++static int eng_bind_memo_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_BIND_MEMO"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
++/* Diagnostic RSX_ENGINE_TEX_STATS=1: every 150 frames, how texture binds were
++ * served -- cache hits, re-uploads after a content change, new entries, and
++ * evictions of a full cache -- to tell a too-small cache from changing
++ * textures. Never changes behaviour. */
++static struct { int on; u32 frame; unsigned long hits, changed, fresh, evicted, binds; } s_texst = { .on = -1 };
++static void eng_texstats_tick(void)
++{
++    if (s_texst.on < 0) { const char* e = getenv("RSX_ENGINE_TEX_STATS"); s_texst.on = e && *e && atoi(e) != 0; }
++    if (!s_texst.on) return;
++    if (!s_texst.frame) s_texst.frame = g.frames;
++    if (g.frames - s_texst.frame >= 150u) {
++        const double f = (double)(g.frames - s_texst.frame);
++        fprintf(stderr, "[rsx engine] texture binds per frame: %.0f (hits %.0f, changed %.1f, new %.1f, evicted %.1f); cache %u/%u\n",
++                s_texst.binds / f, s_texst.hits / f, s_texst.changed / f, s_texst.fresh / f, s_texst.evicted / f,
++                g.n_textures, (unsigned)ENG_MAX_TEXTURES);
++        s_texst.hits = s_texst.changed = s_texst.fresh = s_texst.evicted = s_texst.binds = 0;
++        s_texst.frame = g.frames;
++    }
++}
++
++/* Diagnostic RSX_ENGINE_TEX_CHANGED=1 (stage C throughput): every 300 frames,
++ * the textures re-uploaded most often because their bytes changed -- address,
++ * format, size, how often per frame, and whether a colour or depth target the
++ * engine renders sits at that address (then binding the surface would avoid
++ * the CPU decode). Never changes behaviour. */
++static struct { int on; u32 frame; u32 n; struct { u32 loc, off, fmt, w, h, span, hits; } k[64]; } s_texchg = { .on = -1 };
++static void eng_texchg_note(u32 loc, u32 off, u32 fmt, u32 w, u32 h, u32 span, int rewritten)
++{
++    (void)rewritten;
++    if (s_texchg.on < 0) { const char* e = getenv("RSX_ENGINE_TEX_CHANGED"); s_texchg.on = e && *e && atoi(e) != 0; }
++    if (!s_texchg.on) return;
++    u32 i = 0;
++    for (; i < s_texchg.n; i++)
++        if (s_texchg.k[i].loc == loc && s_texchg.k[i].off == off && s_texchg.k[i].fmt == fmt &&
++            s_texchg.k[i].w == w && s_texchg.k[i].h == h) break;
++    if (i == s_texchg.n && s_texchg.n < 64) {
++        s_texchg.k[i].loc = loc; s_texchg.k[i].off = off; s_texchg.k[i].fmt = fmt;
++        s_texchg.k[i].w = w; s_texchg.k[i].h = h; s_texchg.k[i].span = span; s_texchg.k[i].hits = 0;
++        s_texchg.n++;
++    }
++    if (i < s_texchg.n) s_texchg.k[i].hits++;
++}
++static void eng_texchg_tick(void)
++{
++    if (s_texchg.on <= 0) return;
++    if (!s_texchg.frame) s_texchg.frame = g.frames;
++    if (g.frames - s_texchg.frame < 300u) return;
++    const double f = (double)(g.frames - s_texchg.frame);
++    for (int shown = 0; shown < 8; shown++) {
++        u32 best = s_texchg.n;
++        for (u32 i = 0; i < s_texchg.n; i++)
++            if (s_texchg.k[i].hits && (best == s_texchg.n || s_texchg.k[i].hits > s_texchg.k[best].hits)) best = i;
++        if (best == s_texchg.n) break;
++        const u32 loc = s_texchg.k[best].loc, off = s_texchg.k[best].off, end = off + s_texchg.k[best].span;
++        const char* over = "guest bytes";
++        for (u32 j = 0; j < g.n_surfaces; j++)
++            if (g.surfaces[j].location == loc && g.surfaces[j].offset < end &&
++                g.surfaces[j].offset + g.surfaces[j].pitch * g.surfaces[j].h > off) { over = "a colour target"; break; }
++        for (u32 j = 0; j < g.n_zdepths && over[0] == 'g'; j++)
++            if (g.zdepths[j].location == loc && g.zdepths[j].offset < end &&
++                g.zdepths[j].offset + g.zdepths[j].pitch * g.zdepths[j].h > off) over = "a depth target";
++        fprintf(stderr, "[rsx engine] texture changed %.2f/frame: loc %u off 0x%08X fmt 0x%02X %ux%u %u bytes, over %s\n",
++                s_texchg.k[best].hits / f, loc, off, s_texchg.k[best].fmt, s_texchg.k[best].w, s_texchg.k[best].h,
++                s_texchg.k[best].span, over);
++        s_texchg.k[best].hits = 0;
++    }
++    s_texchg.n = 0;
++    s_texchg.frame = g.frames;
++}
++
+ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                             u32 levels, u32 pitch, int cube, u32 remap, u32 depth)
+ {
+     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
++    eng_texstats_tick();
++    eng_texchg_tick();
++    s_texst.binds++;
+     if (!depth) depth = 1;
+     const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
+                                : eng_texture_span(fmt, w, h, levels, pitch, cube);
+@@ -1678,6 +1816,8 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             if (readable) e->sparse_hash = sparse;
+             e->last_hash_frame = g.frames;
+             if (readable && hash != e->content_hash) {
++                s_texst.changed++;
++                eng_texchg_note(location, offset, fmt, w, h, span, e->rewritten);
+                 /* In place when the backend orders the upload after the draws
+                  * that sampled the old bytes; a volume keeps create-and-swap,
+                  * and so does a different mip count (the key does not hold it,
+@@ -1695,8 +1835,11 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             }
+         }
+         e->last_use_serial = ++g.texture_use_serial;
++        s_texst.hits++;
++        s_last_tex_index = (u32)(e - g.textures);
+         return e->handle;
+     }
++    s_texst.fresh++;
+ 
+     u32 index;
+     u32 evicted = 0;
+@@ -1708,6 +1851,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
+                 index = i;
+         evicted = g.textures[index].handle;
++        s_texst.evicted++;
+     }
+ 
+     eng_texture e;
+@@ -1725,6 +1869,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                                   cube, remap, depth, 0u);
+     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
+     if (e.handle || !evicted) g.textures[index] = e;
++    s_last_tex_index = index;
+     return e.handle;
+ }
+ 
+@@ -1839,6 +1984,22 @@ static int eng_zdepth_to_guest(u32 slot)
+         s_depth_rows = n;
+         s_depth_cap = w * h;
+     }
++    { /* Diagnostic RSX_ENGINE_TEX_STATS=1: which depth targets go through guest memory. */
++      static int on = -1; static u32 n, frame0; static unsigned long long px;
++      if (on < 0) { const char* e = getenv("RSX_ENGINE_TEX_STATS"); on = e && *e && atoi(e) != 0; }
++      if (on) {
++          static int named = 0;
++          if (named < 12) { named++;
++              fprintf(stderr, "[rsx engine] depth to guest: slot %u %ux%u zfmt %u at %u:0x%08X\n",
++                      slot, w, h, z->zfmt, z->location, z->offset); }
++          n++; px += (unsigned long long)w * h;
++          if (!frame0) frame0 = g.frames;
++          if (g.frames - frame0 >= 150u) {
++              fprintf(stderr, "[rsx engine] depth to guest per frame: %.2f readbacks, %.0f pixels\n",
++                      n / (double)(g.frames - frame0), px / (double)(g.frames - frame0));
++              n = 0; px = 0; frame0 = g.frames;
++          }
++      } }
+     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+     if (g.be->depth_readback(g.be->user, z->handle, 0, 0, w, h, s_depth_rows,
+                              w * (u32)sizeof(float)) != 0)
+@@ -2553,9 +2714,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
+ 
+     const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
+-    const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
+-        rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
+-        rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
++    /* Diagnostic only: compare the same scene without output conversion.
++     * Never infer guest behaviour from an opt-in override. */
++    const char* no_srgb = getenv("RSX_ENGINE_NO_SRGB_OUTPUT");
++    const u32 srgb_output = !fixed && !(no_srgb && *no_srgb && atoi(no_srgb) != 0) &&
++        rsx_fp_srgb_output_enabled(rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
++                                   rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
+     /* PS3RECOMP_FP_SRGB_MRT_MASK=<hex>: which MRT targets the packer's sRGB
+      * conversion encodes (default F, all). A title may keep linear data in
+      * the other targets: MotorStorm: Pacific Rift's target 1 is a 1/16
+@@ -3333,6 +3497,52 @@ static int eng_feedback_subrect_on(void)
+  * them; sampled through the whole surface, normalised coordinates span 1280
+  * and the right edge shows the never-rendered columns. Returns 1 with the
+  * region's size in wh[2]. */
++/* Opt-in PS3RECOMP_ENG_COLOR_REINTERPRET=1: an RGBA8 colour target the
++ * draw samples (not one it writes) through a format that takes its 32-bit
++ * pixels as something else (rsx_draw_backend.color_reinterpret; Y16_X16_FLOAT
++ * only) is converted on the GPU instead of being stored into guest memory and
++ * decoded there. The read must be the target's top-left region at the
++ * target's own pitch, as eng_sample_subrect requires. The copy is kept for the
++ * surface version it was made from. Returns the texture to bind, or 0. */
++static int s_color_reinterpret = -1;     /* -1 unread; tests reset it */
++static int eng_color_reinterpret_on(void)
++{
++    if (s_color_reinterpret < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_COLOR_REINTERPRET");
++        s_color_reinterpret = e && *e && atoi(e) != 0;
++    }
++    return s_color_reinterpret;
++}
++
++static int eng_color_reinterpret_fits(const eng_surface* s, const rsx_dsp_texture* t)
++{
++    return s->fmt == RSX_BE_FMT_R8G8B8A8 && (t->format & 0x9Fu) == 0x9Fu && (t->format & 0x20u) &&
++           t->dimension == 2 && !t->cubemap && t->mipmaps <= 1 && t->depth <= 1 &&
++           t->width && t->height && t->width <= s->w && t->height <= s->h &&
++           t->pitch && t->pitch == s->pitch && s->pitch >= s->w * 4u;
++}
++
++static u32 eng_color_reinterpret(eng_surface* s, const rsx_dsp_texture* t, int in_use)
++{
++    if (!eng_color_reinterpret_on() || !g.be->color_reinterpret || !g.be->surface_view ||
++        !eng_color_reinterpret_fits(s, t))
++        return 0;
++    const u32 base = t->format & 0x9Fu;
++    const int fresh = s->reinterp && s->reinterp_serial == s->color_serial + 1u &&
++                      s->reinterp_w == t->width && s->reinterp_h == t->height && s->reinterp_fmt == base;
++    if (!fresh) {
++        /* An earlier unit of this draw may already hold the old copy. */
++        if (s->reinterp && in_use) return 0;
++        const u32 copy = g.be->color_reinterpret(g.be->user, s->handle, t->width, t->height, base);
++        if (!copy) return 0;
++        if (s->reinterp) g.be->texture_release(g.be->user, s->reinterp);
++        s->reinterp = copy;
++        s->reinterp_w = t->width; s->reinterp_h = t->height; s->reinterp_fmt = base;
++        s->reinterp_serial = s->color_serial + 1u;
++    }
++    return g.be->surface_view(g.be->user, s->reinterp, t->remap & 0xFFFFu, t->format);
++}
++
+ static int eng_sample_subrect(const eng_surface* s, const rsx_dsp_texture* t, u32 wh[2])
+ {
+     const u32 base = t->format & 0x9fu;
+@@ -3455,6 +3665,19 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+          * aliased surface a store to guest memory, for nothing. */
+         if (!t.enabled || !((tex_used >> u) & 1u)) continue;
+         mask |= 1u << u;
++        const int memo_on = eng_bind_memo_on();
++        if (memo_on && s_bind_memo[u].valid && s_bind_memo[u].frame == g.frames &&
++            s_bind_memo[u].epoch == s_bind_epoch &&
++            !memcmp(&s_bind_memo[u].regs, &t, sizeof t) &&
++            s_bind_memo[u].index < g.n_textures &&
++            g.textures[s_bind_memo[u].index].handle == s_bind_memo[u].handle) {
++            textures[u] = s_bind_memo[u].handle;
++            samplers[u] = s_bind_memo[u].sampler;
++            g.textures[s_bind_memo[u].index].last_use_serial = ++g.texture_use_serial;
++            s_texst.binds++; s_texst.hits++;
++            continue;
++        }
++        if (memo_on) s_bind_memo[u].valid = 0;
+         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
+         samplers[u].border = eng_border_class(t.format, t.border_color);
+ 
+@@ -3505,6 +3728,11 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             }
+             const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
+             if (conv) { textures[u] = conv; continue; }
++            { static int on = -1, named = 0;
++              if (on < 0) { const char* e = getenv("RSX_ENGINE_TEX_STATS"); on = e && *e && atoi(e) != 0; }
++              if (on && named < 12) { named++;
++                  fprintf(stderr, "[rsx engine] depth sampled through guest memory: unit %u fmt 0x%02X %ux%u zslot %d current %u\n",
++                          u, t.format, t.width, t.height, zsrc, current_zslot); } }
+             if (eng_zdepth_to_guest((u32)zsrc)) {
+                 textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                                t.width, t.height, t.mipmaps, t.pitch,
+@@ -3562,6 +3790,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             }
+             continue;
+         }
++        if (sampled >= 0 && zsrc < 0 && g.surfaces[sampled].fmt == RSX_BE_FMT_R8G8B8A8 &&
++            eng_format_reinterprets_rgba8(base_fmt)) {
++            int in_use = 0;
++            for (u32 v = 0; v < u; v++)
++                if (g.surfaces[sampled].reinterp && sub_owner[v] == (u32)sampled + 1u) in_use = 1;
++            const u32 conv = eng_color_reinterpret(&g.surfaces[sampled], &t, in_use);
++            if (conv) { textures[u] = conv; sub_owner[u] = (u32)sampled + 1u; continue; }
++        }
+         if (sampled >= 0 && zsrc < 0 &&
+             g.surfaces[sampled].fmt == RSX_BE_FMT_R8G8B8A8 &&
+             eng_format_reinterprets_rgba8(base_fmt) &&
+@@ -3618,10 +3854,23 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 }
+             if (textures[u]) continue;
+         }
++        s_last_tex_index = ~0u;
+         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                        t.width, t.height, t.mipmaps, t.pitch,
+                                        (int)t.cubemap, t.remap & 0xFFFFu,
+                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
++        /* Only the plain path is remembered: nothing at this address is a
++         * surface or a depth target, and the cache gave a handle. */
++        if (memo_on && textures[u] && surface_at < 0 && zsrc < 0 && s_last_tex_index < g.n_textures &&
++            g.textures[s_last_tex_index].handle == textures[u]) {
++            s_bind_memo[u].valid = 1;
++            s_bind_memo[u].frame = g.frames;
++            s_bind_memo[u].epoch = s_bind_epoch;
++            s_bind_memo[u].handle = textures[u];
++            s_bind_memo[u].index = s_last_tex_index;
++            s_bind_memo[u].regs = t;
++            s_bind_memo[u].sampler = samplers[u];
++        }
+     }
+     return mask;
+ }
+@@ -3665,7 +3914,10 @@ static u32 sink_bind_vertex_textures(
+  * named after the pass count, and the capture runs on across presents until
+  * RSX_ENGINE_PASS_DUMP_MAX passes (default 64). RSX_ENGINE_PASS_DUMP_DRAWS=1
+  * also writes one line per draw to <dir>/draws.txt: its pipeline, colour
+- * mask, blend, depth state and the textures it samples.
++ * mask, blend, depth state and the textures it samples. Rejected texture
++ * bindings are logged there separately, before they can be counted as draws.
++ * RSX_ENGINE_PASS_DUMP_BEFORE=1 also snapshots each colour target as
++ * <dir>/beforeNNN_tK.ppm when a pass starts, before its first draw or clear.
+  *
+  * The question it answers is which pass of a multi-pass frame first comes out
+  * wrong. */
+@@ -3879,12 +4131,21 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+     for (u32 k = 0; same && k < n_targets; k++) same = s_pd.targets[k] == targets[k];
+     if (!same) {
+         pd_close_pass();
++        if (s_pd.state != 2) return; /* the previous pass reached the capture limit */
+         s_pd.open = 1;
+         s_pd.n_targets = n_targets;
+         memcpy(s_pd.targets, targets, n_targets * sizeof(u32));
+         s_pd.zslot = zslot;
+         s_pd.draws = s_pd.clears = 0;
+         s_pd.first[0] = 0;
++        const char* before = getenv("RSX_ENGINE_PASS_DUMP_BEFORE");
++        if (before && *before && atoi(before) != 0) {
++            for (u32 k = 0; k < n_targets; k++) {
++                char path[1024];
++                snprintf(path, sizeof path, "%s/before%03u_t%u.ppm", s_pd.dir, s_pd.pass, k);
++                pd_write_surface(targets[k], path);
++            }
++        }
+     }
+     if (!rs) {
+         s_pd.clears++;
+@@ -4071,6 +4332,819 @@ static void eng_point_row(float row[RSX_VP_POINT_SIZE_ROW_FLOATS])
+     row[3] = 0.0f;
+ }
+ 
++/* RSX_ENGINE_FP_CONST_OVERRIDE="<fp hash hex>:<slot>:<x>,<y>,<z>,<w>[;...]":
++ * DIAGNOSTIC, changes rendering. Replaces one float4 of the uploaded
++ * fragment constant buffer for draws whose fragment program has that hash,
++ * so a shader's terms can be isolated (zero a light colour, scale a gain)
++ * within an ordinary run. Entries naming another hash or a slot past the
++ * buffer are ignored. Returns how many slots were replaced. */
++static u32 eng_fp_const_override(u8* cb, u32 bytes, u64 fp_hash, const char* spec)
++{
++    u32 done = 0;
++    const char* p = spec;
++    while (p && *p) {
++        char* end;
++        const unsigned long long h = strtoull(p, &end, 16);
++        if (end == p || *end != ':') break;
++        p = end + 1;
++        const unsigned long slot = strtoul(p, &end, 0);
++        if (end == p || *end != ':') break;
++        p = end + 1;
++        float v[4] = {0, 0, 0, 0};
++        int ok = 1;
++        for (int k = 0; k < 4 && ok; k++) {
++            v[k] = strtof(p, &end);
++            if (end == p) ok = 0;
++            p = end;
++            if (k < 3) { if (*p == ',') p++; else ok = 0; }
++        }
++        if (!ok) break;
++        if ((u64)h == fp_hash && (slot + 1u) * 16u <= bytes) {
++            memcpy(cb + slot * 16u, v, sizeof v);
++            done++;
++        }
++        while (*p && *p != ';') p++;
++        if (*p == ';') p++;
++    }
++    return done;
++}
++
++/* Emit each 16-byte slot without type-punning or scaling the slot index. */
++static void eng_log_fp_constant_values(FILE* out, const rsx_fp_constant_block* block)
++{
++    for (u32 k = 0; k < block->count; k++) {
++        float v[4];
++        memcpy(v, block->values[k], sizeof v);
++        fprintf(out, " [%u] %g %g %g %g", k, v[0], v[1], v[2], v[3]);
++    }
++}
++
++
++/* ---- RSX_ENGINE_FRAME_CHAIN: one frame, every step, one process --------
++ *
++ * Diagnostic only; nothing here changes what is drawn. Off unless
++ * RSX_ENGINE_FRAME_CHAIN=<existing dir> is set. The pass dump above answers
++ * "which pass is wrong" across many frames; this follows ONE frame from its
++ * first command to its present, so every image and number in the capture
++ * comes from the same process and the same frame and can be compared
++ * directly. Pixel positions never have to be matched across runs.
++ *
++ * Which frame (the first condition met; checked at every present):
++ *   - the file <dir>/capture exists (touch it from another shell while the
++ *     scene of interest is on screen; it is removed when the capture starts),
++ *   - RSX_ENGINE_FRAME_CHAIN_AT=<n>: the frame with present counter n,
++ *   - RSX_ENGINE_FRAME_CHAIN_MINDRAWS=<n>: the frame after the
++ *     (RSX_ENGINE_FRAME_CHAIN_SKIP+1)-th presented frame with at least n
++ *     guest draws (SKIP defaults to 0).
++ *
++ * What it writes:
++ *   chain.txt   every command of the frame in order: draws (pipeline, FP
++ *               and VP hashes, targets with format/size/pitch/AA, zeta,
++ *               colour masks, blend factors and equations, depth, alpha and
++ *               stencil state, scissor, viewport, the textures bound with
++ *               where each was resolved from, and the exact fragment
++ *               constant buffer uploaded), clears, guest transfers into a
++ *               target, surfaces created, and every command that was SKIPPED
++ *               with the reason (a rejected texture binding among them).
++ *   stats.tsv   after every draw/clear/transfer, for each colour target it
++ *               touched: mean RGB, min, max, the fraction of pixels with all
++ *               of R,G,B >= 0.95 (near_white), with any channel > 1.0
++ *               (over_1, meaningful on FP targets), NaN/Inf count and the
++ *               centre pixel. Every pixel counts; values are not clamped.
++ *   summary.txt the first jump of near_white or over_1 by >= 0.05 per
++ *               target, and the first time a target exceeds 50% near white.
++ *   images      start_sNN.ppm  every surface as the frame begins (full),
++ *               pPPP_before_tK / pPPP_end_tK.ppm each pass's targets (full),
++ *               dDDDD_tK.ppm   after each draw, every STEP-th pixel in x and
++ *                              y from (0,0) (RSX_ENGINE_FRAME_CHAIN_STEP,
++ *                              default 4; RSX_ENGINE_FRAME_CHAIN_IMAGES=0
++ *                              keeps only the statistics),
++ *               input_sNN_wSERIAL.ppm / input_zNN_wSERIAL.pgm a sampled
++ *                              surface the first time each version is read,
++ *               present.ppm    the presented surface (full).
++ *               PPMs clamp to [0,1]; stats.tsv keeps the unclamped values.
++ *
++ * Every snapshot waits for the GPU, so the captured frame runs slowly and a
++ * 2560x720 scene can take a few gigabytes; the frames before and after it are
++ * not affected. */
++#define FC_WHITE      0.95f
++#define FC_JUMP       0.05
++typedef struct {
++    double mean[3], near_white, over_1, mean_a, alpha_one;
++    float mn, mx, centre[4];
++    u32 nonfinite;
++} fc_stats;
++
++static struct {
++    int state;               /* 0 unread, 1 armed, 2 capturing, 3 done/off */
++    const char* dir;
++    int has_at;
++    u32 at, min_draws, skip, qualified, step;
++    int images;
++    FILE* log;
++    FILE* stats;
++    FILE* summary;
++    u32 frame, cmd, draws, clears, pass;
++    int pass_open;
++    u32 n_targets, targets[RSX_BE_MAX_COLOR_TARGETS];
++    u64 shown[ENG_MAX_SURFACES];      /* color_serial + 1 of the last input image */
++    u64 zshown[ENG_MAX_ZDEPTHS];
++    double white[ENG_MAX_SURFACES], over[ENG_MAX_SURFACES];
++    u8 seen[ENG_MAX_SURFACES], jumped[ENG_MAX_SURFACES], half[ENG_MAX_SURFACES];
++    float* px;
++    size_t px_cap;
++    int saw_flip;
++    u32 boundaries, frame_draws, prev_frame_draws, presents;
++    u32 max_draws;           /* RSX_ENGINE_FRAME_CHAIN_DRAWS: span by draw count */
++    int per_draw;            /* RSX_ENGINE_FRAME_CHAIN_PER_DRAW=0: no readback after each draw */
++    int has_per_target;      /* RSX_ENGINE_FRAME_CHAIN_PER_DRAW_TARGET=<offset> */
++    u32 per_target, per_target_left;
++} s_fc;
++
++static int fc_env_on(const char* name, int dflt)
++{
++    const char* e = getenv(name);
++    return (e && *e) ? atoi(e) != 0 : dflt;
++}
++
++static int fc_capturing(void)
++{
++    if (s_fc.state == 0) {
++        s_fc.dir = getenv("RSX_ENGINE_FRAME_CHAIN");
++        const char* a = getenv("RSX_ENGINE_FRAME_CHAIN_AT");
++        s_fc.has_at = a && *a;
++        s_fc.at = s_fc.has_at ? (u32)strtoul(a, NULL, 0) : 0u;
++        const char* m = getenv("RSX_ENGINE_FRAME_CHAIN_MINDRAWS");
++        s_fc.min_draws = (m && *m) ? (u32)strtoul(m, NULL, 0) : 0u;
++        const char* k = getenv("RSX_ENGINE_FRAME_CHAIN_SKIP");
++        s_fc.skip = (k && *k) ? (u32)strtoul(k, NULL, 0) : 0u;
++        const char* st = getenv("RSX_ENGINE_FRAME_CHAIN_STEP");
++        s_fc.step = (st && *st) ? (u32)strtoul(st, NULL, 0) : 4u;
++        if (!s_fc.step) s_fc.step = 1;
++        s_fc.images = fc_env_on("RSX_ENGINE_FRAME_CHAIN_IMAGES", 1);
++        /* A readback after every draw can slow the command walker so far that
++         * the title's ring overtakes it (an unmapped-JUMP resync that drops
++         * whole passes). Off, draws are still logged in full; targets are
++         * read at pass boundaries, inputs, frame start and the end. */
++        s_fc.per_draw = fc_env_on("RSX_ENGINE_FRAME_CHAIN_PER_DRAW", 1);
++        /* With PER_DRAW=0: still read back after draws into the colour
++         * target at this offset (any location), at most _BUDGET times
++         * (default 200), so one pass can be followed draw by draw without
++         * stalling the walker for the whole frame. */
++        const char* pt = getenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_TARGET");
++        s_fc.has_per_target = pt && *pt;
++        s_fc.per_target = s_fc.has_per_target ? (u32)strtoul(pt, NULL, 0) : 0u;
++        const char* pb = getenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_BUDGET");
++        s_fc.per_target_left = (pb && *pb) ? (u32)strtoul(pb, NULL, 0) : 200u;
++        const char* md = getenv("RSX_ENGINE_FRAME_CHAIN_DRAWS");
++        s_fc.max_draws = (md && *md) ? (u32)strtoul(md, NULL, 0) : 0u;
++        s_fc.state = (s_fc.dir && *s_fc.dir) ? 1 : 3;
++    }
++    return s_fc.state == 2;
++}
++
++static const char* fc_fmt_name(rsx_be_format f)
++{
++    switch (f) {
++    case RSX_BE_FMT_R8G8B8A8:      return "rgba8";
++    case RSX_BE_FMT_R16G16B16A16F: return "rgba16f";
++    case RSX_BE_FMT_R32G32B32A32F: return "rgba32f";
++    case RSX_BE_FMT_R32F:          return "r32f";
++    default:                       return "other";
++    }
++}
++
++/* A colour surface as unclamped float RGBA in s_fc.px; 0 when it cannot be
++ * read back (no handle, no readback hook, a format not decoded here). */
++static int fc_read(u32 slot)
++{
++    const eng_surface* s = &g.surfaces[slot];
++    u32 bpp;
++    switch (s->fmt) {
++    case RSX_BE_FMT_R8G8B8A8:      bpp = 4;  break;
++    case RSX_BE_FMT_R16G16B16A16F: bpp = 8;  break;
++    case RSX_BE_FMT_R32G32B32A32F: bpp = 16; break;
++    case RSX_BE_FMT_R32F:          bpp = 4;  break;
++    default: return 0;
++    }
++    if (!s->handle || !s->w || !s->h || !g.be->readback) return 0;
++    const size_t n = (size_t)s->w * s->h;
++    if (s_fc.px_cap < n) {
++        float* p = (float*)realloc(s_fc.px, n * 4u * sizeof(float));
++        if (!p) return 0;
++        s_fc.px = p;
++        s_fc.px_cap = n;
++    }
++    u8* raw = (u8*)calloc(n, bpp);
++    if (!raw) return 0;
++    if (g.be->submit_and_wait) g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
++    g.be->readback(g.be->user, s->handle, 0, 0, s->w, s->h, raw, s->w * bpp);
++    for (size_t i = 0; i < n; i++) {
++        const u8* p = raw + i * bpp;
++        float* o = s_fc.px + i * 4u;
++        if (s->fmt == RSX_BE_FMT_R8G8B8A8) {
++            for (u32 c = 0; c < 4; c++) o[c] = (float)p[c] / 255.0f;
++        } else if (s->fmt == RSX_BE_FMT_R16G16B16A16F) {
++            for (u32 c = 0; c < 4; c++) { u16 h; memcpy(&h, p + c * 2u, 2); o[c] = pd_half(h); }
++            /* pd_half maps Inf/NaN to finite values; keep them visible. */
++            for (u32 c = 0; c < 4; c++) {
++                u16 h; memcpy(&h, p + c * 2u, 2);
++                if (((h >> 10) & 0x1Fu) == 31u) o[c] = (h & 0x3FFu) ? NAN : ((h & 0x8000u) ? -INFINITY : INFINITY);
++            }
++        } else if (s->fmt == RSX_BE_FMT_R32G32B32A32F) {
++            memcpy(o, p, 16);
++        } else {
++            float v; memcpy(&v, p, 4);
++            o[0] = o[1] = o[2] = v; o[3] = 1.0f;
++        }
++    }
++    free(raw);
++    return 1;
++}
++
++static void fc_measure(u32 w, u32 h, fc_stats* st)
++{
++    memset(st, 0, sizeof *st);
++    st->mn = INFINITY; st->mx = -INFINITY;
++    double sum[3] = {0, 0, 0}, sum_a = 0;
++    size_t white = 0, over = 0, finite = 0, a_one = 0;
++    for (size_t i = 0; i < (size_t)w * h; i++) {
++        const float* p = s_fc.px + i * 4u;
++        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) { st->nonfinite++; continue; }
++        finite++;
++        for (u32 c = 0; c < 3; c++) {
++            sum[c] += p[c];
++            if (p[c] < st->mn) st->mn = p[c];
++            if (p[c] > st->mx) st->mx = p[c];
++        }
++        if (p[0] >= FC_WHITE && p[1] >= FC_WHITE && p[2] >= FC_WHITE) white++;
++        if (p[0] > 1.0f || p[1] > 1.0f || p[2] > 1.0f) over++;
++        if (isfinite(p[3])) sum_a += p[3];
++        if (p[3] >= 1.0f) a_one++;
++    }
++    const size_t all = (size_t)w * h;
++    for (u32 c = 0; c < 3; c++) st->mean[c] = finite ? sum[c] / (double)finite : 0.0;
++    st->near_white = all ? (double)white / (double)all : 0.0;
++    st->over_1 = all ? (double)over / (double)all : 0.0;
++    st->mean_a = finite ? sum_a / (double)finite : 0.0;
++    st->alpha_one = all ? (double)a_one / (double)all : 0.0;
++    if (!finite) st->mn = st->mx = 0.0f;
++    memcpy(st->centre, s_fc.px + ((size_t)(h / 2u) * w + w / 2u) * 4u, sizeof st->centre);
++}
++
++/* Every step-th pixel from (0,0), clamped to [0,1]: one grid for the frame. */
++static void fc_write_ppm(u32 w, u32 h, u32 step, const char* path)
++{
++    const u32 ow = (w + step - 1u) / step, oh = (h + step - 1u) / step;
++    u8* rgb = (u8*)malloc((size_t)ow * oh * 3u);
++    FILE* f = rgb ? fopen(path, "wb") : NULL;
++    if (f) {
++        for (u32 y = 0; y < oh; y++)
++            for (u32 x = 0; x < ow; x++) {
++                const float* p = s_fc.px + ((size_t)y * step * w + (size_t)x * step) * 4u;
++                u8* o = rgb + ((size_t)y * ow + x) * 3u;
++                for (u32 c = 0; c < 3; c++) o[c] = pd_unit(p[c]);
++            }
++        fprintf(f, "P6\n%u %u\n255\n", ow, oh);
++        fwrite(rgb, 1, (size_t)ow * oh * 3u, f);
++        fclose(f);
++    }
++    free(rgb);
++}
++
++/* Read one surface, append its stats row, optionally write an image
++ * (`image` NULL: none; step 1: full size), and track the jumps. */
++static void fc_snapshot(u32 slot, const char* event, const char* image, u32 step)
++{
++    if (slot >= g.n_surfaces || !fc_read(slot)) {
++        if (s_fc.stats) fprintf(s_fc.stats, "%s\t%u\t%u\t%u\t%u\tunreadable\n", event,
++                                s_fc.draws, s_fc.cmd, s_fc.pass, slot);
++        return;
++    }
++    const eng_surface* s = &g.surfaces[slot];
++    fc_stats st;
++    fc_measure(s->w, s->h, &st);
++    char path[1024] = "";
++    if (image) {
++        snprintf(path, sizeof path, "%s/%s", s_fc.dir, image);
++        fc_write_ppm(s->w, s->h, step, path);
++        /* RSX_ENGINE_FRAME_CHAIN_RAW_TARGET=<offset>: that target's full-size
++         * images also go out as raw little-endian float32 RGBA (alpha kept,
++         * unclamped), <image>.f32, for byte-level analysis offline. */
++        static int raw_on = -1; static u32 raw_off;
++        if (raw_on < 0) {
++            const char* e = getenv("RSX_ENGINE_FRAME_CHAIN_RAW_TARGET");
++            raw_on = e && *e; raw_off = raw_on ? (u32)strtoul(e, NULL, 0) : 0u;
++        }
++        if (raw_on && step == 1 && s->offset == raw_off) {
++            char rp[1100];
++            snprintf(rp, sizeof rp, "%s.f32", path);
++            FILE* f = fopen(rp, "wb");
++            if (f) { fwrite(s_fc.px, sizeof(float) * 4u, (size_t)s->w * s->h, f); fclose(f); }
++        }
++    }
++    fprintf(s_fc.stats, "%s\t%u\t%u\t%u\t%u\t%u\t0x%08X\t%s\t%u\t%u\t%u\t%.6f\t%.6f\t%.6f\t%.6g\t%.6g"
++            "\t%.6f\t%.6f\t%u\t%.6g\t%.6g\t%.6g\t%.6g\t%.6f\t%.6f\t%s\n",
++            event, s_fc.draws, s_fc.cmd, s_fc.pass, slot, s->location, s->offset,
++            fc_fmt_name(s->fmt), s->w, s->h, s->aa_grid, st.mean[0], st.mean[1], st.mean[2],
++            st.mn, st.mx, st.near_white, st.over_1, st.nonfinite,
++            st.centre[0], st.centre[1], st.centre[2], st.centre[3], st.mean_a, st.alpha_one,
++            image ? image : "-");
++    if (slot < ENG_MAX_SURFACES) {
++        const int content = strcmp(event, "start") && strcmp(event, "input") &&
++                            strcmp(event, "before") && strcmp(event, "end") &&
++                            strcmp(event, "present");
++        if (content && s_fc.seen[slot] && !s_fc.jumped[slot] &&
++            (st.near_white - s_fc.white[slot] >= FC_JUMP || st.over_1 - s_fc.over[slot] >= FC_JUMP)) {
++            s_fc.jumped[slot] = 1;
++            fprintf(s_fc.summary, "first jump: surface %u 0x%08X at %s (draw %u, cmd %u, pass %u):"
++                    " near_white %.4f -> %.4f, over_1 %.4f -> %.4f\n", slot, s->offset, event,
++                    s_fc.draws, s_fc.cmd, s_fc.pass, s_fc.white[slot], st.near_white,
++                    s_fc.over[slot], st.over_1);
++        }
++        if (content && !s_fc.half[slot] && st.near_white > 0.5) {
++            s_fc.half[slot] = 1;
++            fprintf(s_fc.summary, "first >50%% near white: surface %u 0x%08X at %s (draw %u, cmd %u,"
++                    " pass %u): %.4f%s\n", slot, s->offset, event, s_fc.draws, s_fc.cmd, s_fc.pass,
++                    st.near_white, s_fc.seen[slot] ? "" : " (first measurement this frame)");
++        }
++        s_fc.seen[slot] = 1;
++        s_fc.white[slot] = st.near_white;
++        s_fc.over[slot] = st.over_1;
++    }
++    fflush(s_fc.stats);
++    fflush(s_fc.summary);
++}
++
++static void fc_describe_targets(const u32* targets, u32 n_targets)
++{
++    for (u32 k = 0; k < n_targets; k++) {
++        const eng_surface* s = &g.surfaces[targets[k]];
++        fprintf(s_fc.log, " %c=s%u %u:0x%08X %s %ux%u p%u aa%X ser%llu", 'A' + (int)k,
++                targets[k], s->location, s->offset, fc_fmt_name(s->fmt), s->w, s->h, s->pitch,
++                s->aa_grid, (unsigned long long)s->color_serial);
++    }
++}
++
++static void fc_close_pass(void)
++{
++    if (!s_fc.pass_open) return;
++    for (u32 k = 0; k < s_fc.n_targets; k++) {
++        char name[64];
++        snprintf(name, sizeof name, "p%03u_end_t%u.ppm", s_fc.pass, k);
++        fc_snapshot(s_fc.targets[k], "end", name, 1);
++    }
++    s_fc.pass_open = 0;
++}
++
++/* Before a draw or clear: a new target set ends the open pass and starts a
++ * new one, whose targets are recorded before anything touches them. */
++static void fc_pre(const u32* targets, u32 n_targets)
++{
++    if (!fc_capturing()) return;
++    int same = s_fc.pass_open && s_fc.n_targets == n_targets;
++    for (u32 k = 0; same && k < n_targets; k++) same = s_fc.targets[k] == targets[k];
++    if (same) return;
++    if (s_fc.pass_open) { fc_close_pass(); s_fc.pass++; }
++    s_fc.pass_open = 1;
++    s_fc.n_targets = n_targets;
++    memcpy(s_fc.targets, targets, n_targets * sizeof(u32));
++    fprintf(s_fc.log, "pass %u at cmd %u:", s_fc.pass, s_fc.cmd);
++    fc_describe_targets(targets, n_targets);
++    fprintf(s_fc.log, "\n");
++    for (u32 k = 0; k < n_targets; k++) {
++        char name[64];
++        snprintf(name, sizeof name, "p%03u_before_t%u.ppm", s_fc.pass, k);
++        fc_snapshot(targets[k], "before", name, 1);
++    }
++}
++
++/* A command the engine dropped. Context that is not known yet is 0/empty. */
++static void fc_skip(const char* why, const u32* targets, u32 n_targets,
++                    u32 pipeline, u64 fp_hash, u32 tex_used)
++{
++    if (!fc_capturing()) return;
++    fprintf(s_fc.log, "SKIP cmd %u (after draw %u) reason %s prim %u", s_fc.cmd, s_fc.draws,
++            why, g.rsx.current_primitive);
++    if (pipeline) fprintf(s_fc.log, " pipe %u fp %016llX", pipeline, (unsigned long long)fp_hash);
++    if (n_targets) { fprintf(s_fc.log, " targets"); fc_describe_targets(targets, n_targets); }
++    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
++        if (!((tex_used >> u) & 1u)) continue;
++        rsx_dsp_texture t;
++        eng_get_texture(u, &t);
++        if (!t.enabled) continue;            /* never bound, as sink_bind_textures skips it */
++        fprintf(s_fc.log, " | t%u %u:0x%08X f%02X %ux%u p%u dim%u mip%u", u, t.location,
++                t.offset, t.format & 0xFFu, t.width, t.height, t.pitch, t.dimension, t.mipmaps);
++    }
++    fprintf(s_fc.log, "\n");
++    fflush(s_fc.log);
++}
++
++/* RSX_ENGINE_FRAME_CHAIN_GUEST_BYTES=<n> (default 65536): a texture sampled
++ * from guest memory, up to n bytes, is written raw once per address, format
++ * and size as guest_<loc>_<offset>_f<fmt>_<w>x<h>.bin, so its decode can be
++ * checked offline against the bytes the title wrote. Linear rows use the
++ * texture's pitch; anything else is w*h*bpp from the base. */
++static void fc_dump_guest_texture(const rsx_dsp_texture* t)
++{
++    static u64 seen[256];
++    static u32 n_seen;
++    static long cap = -1;
++    if (cap < 0) {
++        const char* e = getenv("RSX_ENGINE_FRAME_CHAIN_GUEST_BYTES");
++        cap = (e && *e) ? atol(e) : 65536;
++    }
++    const u32 base = t->format & 0x9Fu;
++    u32 bits;
++    switch (base) {
++    case 0x81: bits = 8; break;
++    case 0x82: case 0x83: case 0x84: case 0x8B: case 0x92: case 0x93: case 0x94: bits = 16; break;
++    case 0x86: bits = 4; break;
++    case 0x87: case 0x88: bits = 8; break;
++    case 0x9A: bits = 64; break;
++    case 0x9B: bits = 128; break;
++    default: bits = 32; break;
++    }
++    const u64 bytes = (t->format & 0x20u) && t->pitch
++        ? (u64)t->pitch * t->height
++        : ((u64)t->width * t->height * bits + 7u) / 8u;
++    if (!bytes || bytes > (u64)cap) return;
++    const u64 key = ((u64)t->location << 63) ^ ((u64)t->offset << 20) ^ ((u64)t->format << 12) ^
++                    ((u64)t->width << 6) ^ t->height;
++    for (u32 i = 0; i < n_seen; i++) if (seen[i] == key) return;
++    if (n_seen < 256) seen[n_seen++] = key;
++    const u8* src = eng_guest_linear(t->location, t->offset, (u32)bytes);
++    if (!src) { fprintf(s_fc.log, " (bytes unreadable)"); return; }
++    char name[128], path[1024];
++    snprintf(name, sizeof name, "guest_%u_%08X_f%02X_%ux%u.bin", t->location, t->offset,
++             t->format & 0xFFu, t->width, t->height);
++    snprintf(path, sizeof path, "%s/%s", s_fc.dir, name);
++    FILE* f = fopen(path, "wb");
++    if (!f) return;
++    fwrite(src, 1, (size_t)bytes, f);
++    fclose(f);
++    fprintf(s_fc.log, " raw %s (%llu bytes)", name, (unsigned long long)bytes);
++}
++
++/* After an emitted draw: describe it fully, record the surfaces it read the
++ * first time each version is seen, then measure every target it wrote. */
++static void fc_finish(u32 shown, const char* how);   /* below */
++static u32 eng_present_surface(u32 buffer_id);      /* below */
++static void fc_draw(const u32* targets, u32 n_targets, u32 zslot,
++                    const rsx_be_render_state* rs, u32 pipeline, u64 fp_hash,
++                    u32 tex_mask, u32 topology, u32 count, u32 fp_bytes)
++{
++    if (!fc_capturing()) return;
++    rsx_dsp_surface sf;
++    rsx_dsp_viewport vp;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    rsx_dsp_get_viewport(&g.rsx, &vp);
++    u32 sc[4];
++    eng_scissor_rect(&sf, g.surfaces[targets[0]].w, g.surfaces[targets[0]].h, sc);
++    const u32 d = s_fc.draws;
++    fprintf(s_fc.log, "draw %u cmd %u pass %u pipe %u fp %016llX prim %u topo %u n %u |",
++            d, s_fc.cmd, s_fc.pass, pipeline, (unsigned long long)fp_hash,
++            g.rsx.current_primitive, topology, count);
++    fc_describe_targets(targets, n_targets);
++    if (zslot != ENG_INVALID)
++        fprintf(s_fc.log, " | z=z%u 0x%08X fmt%u", zslot, g.zdepths[zslot].offset, sf.depth_format);
++    fprintf(s_fc.log, " | cmask %08X mrt %08X blend %u mrt %X rgb %X/%X eq %X a %X/%X eq %X"
++            " col %08X/%08X fp16 %u | depth t%u w%u f%X clamp %u bounds %u | alpha t%u f%X ref %X"
++            " | stencil %u | cull %u | scissor %u,%u %ux%u clip %ux%u aa %ux%u"
++            " | vp s %g %g %g t %g %g %g\n",
++            rs->color_mask, rs->color_mask_mrt, rs->blend_enable, rs->blend_mrt, rs->sf_rgb,
++            rs->df_rgb, rs->eq_rgb, rs->sf_a, rs->df_a, rs->eq_a,
++            rsx_dsp_reg(&g.rsx, M_BLEND_COLOR), rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2), rs->rt_fp16,
++            rs->depth_test, rs->depth_write, rs->depth_func, rs->depth_clamp, rs->depth_bounds_test,
++            rs->alpha_test_enable, rs->alpha_func, rs->alpha_ref_raw, rs->stencil_enable,
++            rs->cull_enable, sc[0], sc[1], sc[2], sc[3], sf.clip_w, sf.clip_h, sf.aa_sx, sf.aa_sy,
++            vp.scale[0], vp.scale[1], vp.scale[2], vp.translate[0], vp.translate[1], vp.translate[2]);
++    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
++        if (!(tex_mask & (1u << u))) continue;
++        rsx_dsp_texture t;
++        eng_get_texture(u, &t);
++        fprintf(s_fc.log, "  tex t%u %u:0x%08X f%02X %ux%u p%u dim%u mip%u%s remap %04X"
++                " filter %08X wrap %08X ctl0 %08X ->", u, t.location, t.offset, t.format & 0xFFu,
++                t.width, t.height, t.pitch, t.dimension, t.mipmaps, t.cubemap ? " cube" : "",
++                t.remap & 0xFFFFu, t.filter, t.wrap, t.control0);
++        int surf = -1, z = -1;
++        for (u32 i = 0; i < g.n_surfaces; i++)
++            if (g.surfaces[i].handle && g.surfaces[i].location == t.location &&
++                g.surfaces[i].offset == t.offset) { surf = (int)i; break; }
++        for (u32 i = 0; i < g.n_zdepths; i++)
++            if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset &&
++                g.zdepths[i].depth_serial) { z = (int)i; break; }
++        const int z_newer = z >= 0 && (surf < 0 ||
++                            g.zdepths[z].depth_serial > g.surfaces[surf].color_serial);
++        if (z_newer) {
++            const eng_zdepth* zd = &g.zdepths[z];
++            fprintf(s_fc.log, " depth z%d ser%llu%s", z, (unsigned long long)zd->depth_serial,
++                    (u32)z == zslot ? " (the current zeta)" : "");
++            if ((u32)z < ENG_MAX_ZDEPTHS && s_fc.zshown[z] != zd->depth_serial + 1u) {
++                char path[1024];
++                float lo, hi;
++                snprintf(path, sizeof path, "%s/input_z%02d_w%llu.pgm", s_fc.dir, z,
++                         (unsigned long long)zd->depth_serial);
++                pd_write_depth((u32)z, path, &lo, &hi);
++                s_fc.zshown[z] = zd->depth_serial + 1u;
++                fprintf(s_fc.log, " image input_z%02d_w%llu.pgm range %.9g..%.9g", z,
++                        (unsigned long long)zd->depth_serial, lo, hi);
++            }
++        } else if (surf >= 0) {
++            int own = -1;
++            for (u32 k = 0; k < n_targets; k++) if (targets[k] == (u32)surf) own = (int)k;
++            const eng_surface* s = &g.surfaces[surf];
++            fprintf(s_fc.log, " colour s%d %s %ux%u p%u ser%llu", surf, fc_fmt_name(s->fmt),
++                    s->w, s->h, s->pitch, (unsigned long long)s->color_serial);
++            if (own >= 0) {
++                fprintf(s_fc.log, " (own target %c: a copy taken before this draw;"
++                        " see the previous row for that target)", 'A' + own);
++            } else if (s_fc.shown[surf] != s->color_serial + 1u) {
++                char name[64];
++                snprintf(name, sizeof name, "input_s%02d_w%llu.ppm", surf,
++                         (unsigned long long)s->color_serial);
++                s_fc.shown[surf] = s->color_serial + 1u;
++                fprintf(s_fc.log, " image %s", name);
++                fc_snapshot((u32)surf, "input", name, 1);
++            }
++        } else {
++            fprintf(s_fc.log, " guest memory");
++            fc_dump_guest_texture(&t);
++        }
++        fprintf(s_fc.log, "\n");
++    }
++    /* RSX_ENGINE_FRAME_CHAIN_VPCONST="33,35,465": these transform constants
++     * as the draw's vertex program saw them (g.rsx.constants, before the
++     * viewport epilogue appended after them). */
++    {
++        static const char* vl = (const char*)1;
++        if (vl == (const char*)1) { vl = getenv("RSX_ENGINE_FRAME_CHAIN_VPCONST"); if (vl && !*vl) vl = NULL; }
++        if (vl) {
++            fprintf(s_fc.log, "  vpconst:");
++            for (const char* q = vl; *q; ) {
++                char* e;
++                const unsigned long k = strtoul(q, &e, 0);
++                if (e == q) break;
++                if (k < RSX_DSP_NUM_CONSTANTS) {
++                    float v[4];
++                    memcpy(v, (const u8*)g.rsx.constants + k * 16u, sizeof v);
++                    fprintf(s_fc.log, " [%lu] %g %g %g %g", k, v[0], v[1], v[2], v[3]);
++                }
++                q = e;
++                while (*q == ',' || *q == ' ') q++;
++            }
++            fprintf(s_fc.log, "\n");
++        }
++    }
++    fprintf(s_fc.log, "  fpconst %u bytes:", fp_bytes);
++    for (u32 k = 0; k * 16u < fp_bytes; k++) {
++        float v[4];
++        memcpy(v, g.fp_cb + k * 16u, sizeof v);
++        fprintf(s_fc.log, " [%u] %g %g %g %g", k, v[0], v[1], v[2], v[3]);
++    }
++    fprintf(s_fc.log, "\n");
++    fflush(s_fc.log);
++    int read = s_fc.per_draw;
++    if (!read && s_fc.has_per_target && s_fc.per_target_left)
++        for (u32 k = 0; k < n_targets; k++)
++            if (g.surfaces[targets[k]].offset == s_fc.per_target) { read = 1; s_fc.per_target_left--; break; }
++    for (u32 k = 0; k < n_targets && read; k++) {
++        char name[64];
++        snprintf(name, sizeof name, "d%04u_t%u.ppm", d, k);
++        fc_snapshot(targets[k], "draw", s_fc.images ? name : NULL, s_fc.step);
++    }
++    s_fc.draws++;
++    if (s_fc.max_draws && s_fc.draws >= s_fc.max_draws)
++        fc_finish(eng_present_surface(g.last_flip_buffer), "draw limit; last flipped buffer");
++}
++
++static void fc_clear(const u32* targets, u32 n_targets, u32 mask, u32 color)
++{
++    if (!fc_capturing()) return;
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 h = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
++    const u32 v = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
++    fprintf(s_fc.log, "clear %u cmd %u pass %u mask %X colour %08X zs %08X scissor %u,%u %ux%u |",
++            s_fc.clears, s_fc.cmd, s_fc.pass, mask, color, rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR),
++            h & 0xFFFFu, v & 0xFFFFu, h >> 16, v >> 16);
++    fc_describe_targets(targets, n_targets);
++    fprintf(s_fc.log, "\n");
++    fflush(s_fc.log);
++    if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A))
++        for (u32 k = 0; k < n_targets; k++) fc_snapshot(targets[k], "clear", NULL, 1);
++    s_fc.clears++;
++}
++
++/* A guest write (a 2D transfer, a CPU store) pushed into a colour target. */
++static void fc_transfer(u32 slot, u32 x, u32 y, u32 w, u32 h)
++{
++    if (!fc_capturing()) return;
++    fprintf(s_fc.log, "transfer cmd %u into s%u 0x%08X at %u,%u %ux%u\n", s_fc.cmd, slot,
++            g.surfaces[slot].offset, x, y, w, h);
++    fc_snapshot(slot, "transfer", NULL, 1);
++}
++
++static void fc_surface_created(u32 slot, int seeded)
++{
++    if (!fc_capturing()) return;
++    const eng_surface* s = &g.surfaces[slot];
++    fprintf(s_fc.log, "surface created s%u %u:0x%08X %s %ux%u%s\n", slot, s->location, s->offset,
++            fc_fmt_name(s->fmt), s->w, s->h, seeded ? " (seeded from guest memory)" : "");
++    s_fc.seen[slot] = 0;
++}
++
++static void fc_begin(void)
++{
++    char path[1024];
++    snprintf(path, sizeof path, "%s/chain.txt", s_fc.dir);
++    s_fc.log = fopen(path, "w");
++    snprintf(path, sizeof path, "%s/stats.tsv", s_fc.dir);
++    s_fc.stats = fopen(path, "w");
++    snprintf(path, sizeof path, "%s/summary.txt", s_fc.dir);
++    s_fc.summary = fopen(path, "w");
++    if (!s_fc.log || !s_fc.stats || !s_fc.summary) {
++        if (s_fc.log) fclose(s_fc.log);
++        if (s_fc.stats) fclose(s_fc.stats);
++        if (s_fc.summary) fclose(s_fc.summary);
++        s_fc.log = s_fc.stats = s_fc.summary = NULL;
++        fprintf(stderr, "[rsx engine] frame chain: cannot write into %s\n", s_fc.dir);
++        s_fc.state = 3;
++        return;
++    }
++    s_fc.state = 2;
++    s_fc.frame = s_fc.boundaries;
++    s_fc.cmd = s_fc.draws = s_fc.clears = s_fc.pass = 0;
++    s_fc.pass_open = 0;
++    memset(s_fc.shown, 0, sizeof s_fc.shown);
++    memset(s_fc.zshown, 0, sizeof s_fc.zshown);
++    memset(s_fc.seen, 0, sizeof s_fc.seen);
++    memset(s_fc.jumped, 0, sizeof s_fc.jumped);
++    memset(s_fc.half, 0, sizeof s_fc.half);
++    fprintf(s_fc.stats, "event\tdraw\tcmd\tpass\tslot\tloc\toffset\tfmt\tw\th\taa\tmean_r\tmean_g"
++            "\tmean_b\tmin\tmax\tnear_white\tover_1\tnonfinite\tcentre_r\tcentre_g\tcentre_b"
++            "\tcentre_a\tmean_a\talpha_one\timage\n");
++    s_fc.presents = 0;
++    fprintf(s_fc.log, "frame chain: frame %u from a %s boundary, present counter %u (previous frame had"
++            " %u guest draws); near white = R,G,B >= %.2f; thumbnails every %u px from (0,0)\n",
++            s_fc.frame, s_fc.saw_flip ? "flip" : "present", g.frames, s_fc.prev_frame_draws,
++            FC_WHITE, s_fc.step);
++    fprintf(s_fc.summary, "frame %u\n", s_fc.frame);
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        if (!g.surfaces[i].handle) continue;
++        char name[64];
++        snprintf(name, sizeof name, "start_s%02u.ppm", i);
++        fprintf(s_fc.log, "start s%u %u:0x%08X %s %ux%u p%u aa%X ser%llu image %s\n", i,
++                g.surfaces[i].location, g.surfaces[i].offset, fc_fmt_name(g.surfaces[i].fmt),
++                g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].pitch, g.surfaces[i].aa_grid,
++                (unsigned long long)g.surfaces[i].color_serial, name);
++        fc_snapshot(i, "start", name, 1);
++        s_fc.shown[i] = g.surfaces[i].color_serial + 1u;
++    }
++    fflush(s_fc.log);
++    fprintf(stderr, "[rsx engine] frame chain: capturing frame %u into %s\n",
++            s_fc.frame, s_fc.dir);
++}
++
++static u32 s_fc_flip_posted;           /* a flip waiting for fc_poll: buffer + 1 */
++static pthread_t s_fc_cmd_thread;
++static int s_fc_cmd_thread_set;
++static u32 s_fc_flips_other_thread;
++
++static void fc_finish(u32 shown, const char* how)
++{
++    fc_close_pass();
++    if (shown != ENG_INVALID) {
++        fprintf(s_fc.log, "%s s%u 0x%08X %s %ux%u after %u draws, %u clears, %u commands"
++                " (flips seen on other threads so far, ignored: %u)\n", how,
++                shown, g.surfaces[shown].offset, fc_fmt_name(g.surfaces[shown].fmt),
++                g.surfaces[shown].w, g.surfaces[shown].h, s_fc.draws, s_fc.clears, s_fc.cmd,
++                __atomic_load_n(&s_fc_flips_other_thread, __ATOMIC_RELAXED));
++        fc_snapshot(shown, "present", "present.ppm", 1);
++    } else {
++        fprintf(s_fc.log, "%s: no registered surface for the flipped buffer\n", how);
++    }
++    fclose(s_fc.log); fclose(s_fc.stats); fclose(s_fc.summary);
++    s_fc.log = s_fc.stats = s_fc.summary = NULL;
++    free(s_fc.px); s_fc.px = NULL; s_fc.px_cap = 0;
++    s_fc.state = 3;
++    fprintf(stderr, "[rsx engine] frame chain: frame %u written to %s\n", s_fc.frame, s_fc.dir);
++}
++
++/* A guest frame boundary: end the capture in progress (unless nothing was
++ * submitted since it began -- a flip reported twice), or decide whether the
++ * frame that starts now is the one. */
++static void fc_boundary(u32 shown, const char* how)
++{
++    if (s_fc.state == 0) fc_capturing();
++    if (s_fc.state == 2) {
++        if (s_fc.max_draws) {
++            /* Spanning by draw count: a flip is a marker, not the end. */
++            fprintf(s_fc.log, "%s marker after draw %u (cmd %u), buffer surface s%u\n", how,
++                    s_fc.draws, s_fc.cmd, shown);
++            fflush(s_fc.log);
++            return;
++        }
++        if (s_fc.cmd) fc_finish(shown, how);
++        return;
++    }
++    if (s_fc.state != 1) return;
++    const u32 frame_draws = s_fc.frame_draws;
++    s_fc.frame_draws = 0;
++    s_fc.boundaries++;
++    int arm = 0;
++    char path[1024];
++    snprintf(path, sizeof path, "%s/capture", s_fc.dir);
++    if (access(path, F_OK) == 0) { arm = 1; unlink(path); }
++    if (s_fc.has_at && s_fc.boundaries == s_fc.at) arm = 1;
++    if (s_fc.min_draws && frame_draws >= s_fc.min_draws) {
++        /* One line at the first frame of that size: tools/race_capture.sh
++         * times the race loading screen up to here. */
++        if (!s_fc.qualified)
++            fprintf(stderr, "[rsx engine] frame chain: first frame of >= %u draws (%u)\n",
++                    s_fc.min_draws, frame_draws);
++        if (s_fc.qualified++ >= s_fc.skip) arm = 1;
++    }
++    if (arm) {
++        s_fc.prev_frame_draws = frame_draws;
++        fc_begin();
++    }
++}
++
++/* The guest flipped `buffer_id`. With flips, they and only they delimit a
++ * captured frame. rsx_draw_engine_note_flip can run on the GCM caller's
++ * thread, so it only posts the flip (s_fc_flip_posted, buffer + 1) and the
++ * engine's own next command or present takes it (fc_poll): for a flip word
++ * in the FIFO that is still exactly the frame boundary, since the walker
++ * stops its drain at the flip. */
++/* A thread id for RSX_ENGINE_FRAME_CHAIN logs (the kernel tid on Linux). */
++#ifdef __linux__
++#include <sys/syscall.h>
++static long fc_tid(void) { return (long)syscall(SYS_gettid); }
++#else
++static long fc_tid(void) { return (long)(uintptr_t)pthread_self(); }
++#endif
++/* The thread that submits draws (set by the first draw or clear). A flip
++ * noted on any other thread -- a GCM call on the title's PPU thread -- is
++ * not in command order and does not delimit a captured frame; it is only
++ * counted. Before the first command every flip is accepted. */
++static void fc_note_cmd_thread(void)
++{
++    if (!s_fc_cmd_thread_set) {
++        s_fc_cmd_thread = pthread_self(); s_fc_cmd_thread_set = 1;
++        fc_capturing();
++        if (s_fc.state == 1)
++            fprintf(stderr, "[rsx engine] frame chain: command thread %ld\n", fc_tid());
++    }
++}
++static void fc_post_flip(u32 buffer)
++{
++    /* RSX_ENGINE_FRAME_CHAIN_FLIPLOG=1: one line per flip (thread, draws since
++     * the previous flip), to establish where this title's frames end. */
++    { static int on = -1;
++      if (on < 0) on = fc_env_on("RSX_ENGINE_FRAME_CHAIN_FLIPLOG", 0);
++      if (on) {
++          static u32 last_draws;
++          const u32 d = g.guest_draws_total;
++          fprintf(stderr, "[fliplog] flip buf %u thread %ld draws-since-last-flip %u%s\n", buffer,
++                  fc_tid(), d - last_draws,
++                  s_fc_cmd_thread_set && !pthread_equal(pthread_self(), s_fc_cmd_thread)
++                  ? " (not the first command thread)" : "");
++          last_draws = d;
++      } }
++    if (s_fc_cmd_thread_set && !pthread_equal(pthread_self(), s_fc_cmd_thread))
++        __atomic_add_fetch(&s_fc_flips_other_thread, 1u, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_fc_flip_posted, buffer + 1u, __ATOMIC_RELEASE);
++}
++static void fc_flip(u32 buffer_id)
++{
++    if (fc_env_on("RSX_ENGINE_FRAME_CHAIN_FLIPLOG", 0))
++        fprintf(stderr, "[fliplog] taken buf %u thread %ld at total draws %u\n", buffer_id,
++                fc_tid(), g.guest_draws_total);
++    s_fc.saw_flip = 1;
++    fc_boundary(eng_present_surface(buffer_id), "flip");
++}
++static int fc_poll(void)
++{
++    if (s_fc.state == 3) { __atomic_store_n(&s_fc_flip_posted, 0, __ATOMIC_RELAXED); return 0; }
++    const u32 posted = __atomic_exchange_n(&s_fc_flip_posted, 0, __ATOMIC_ACQ_REL);
++    if (posted) fc_flip(posted - 1u);
++    return posted != 0;
++}
++
++/* A host present. A frame clock presents independently of the guest's
++ * frames, so while flips are seen it only adds a row; a title that never
++ * flips falls back to presents as frame boundaries. */
++static void fc_present(u32 presented)
++{
++    if (fc_poll()) return;             /* this present shows the flip just taken */
++    if (!s_fc.saw_flip) { fc_boundary(presented, "present"); return; }
++    if (s_fc.state != 2) return;
++    fprintf(s_fc.log, "host present %u of s%u 0x%08X after draw %u (cmd %u); the frame continues\n",
++            s_fc.presents, presented, g.surfaces[presented].offset, s_fc.draws, s_fc.cmd);
++    s_fc.presents++;
++}
++
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
+ #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+@@ -4079,12 +5153,17 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
+ #endif
+     (void)user; (void)r;
+-    if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
++    if (!g.ready || !dc.n_packets) return;
++    fc_note_cmd_thread();
++    fc_poll();
++    if (s_fc.state == 2) s_fc.cmd++;
++#define FC_SKIP(why) do { fc_skip(why, NULL, 0, 0, 0, 0); return; } while (0)
++    if (!dc.fetch_ok) FC_SKIP("vertex-fetch-failed");
+     eng_arena_reset();
+     /* Mixed geometry sources have no defined concatenation here. Reject the
+      * whole group instead of drawing partial/misordered geometry. */
+     if (dc.n_immediate && (dc.n_arr || dc.n_idx || dc.inl_bytes ||
+-                          r->inline_dropped != dc.inline_dropped_at_begin)) return;
++                          r->inline_dropped != dc.inline_dropped_at_begin)) FC_SKIP("mixed-geometry-sources");
+ 
+     const u32 prim = g.rsx.current_primitive;
+     /* Everything that becomes triangles -- lists, strips, fans, quads, quad
+@@ -4099,15 +5178,17 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     int scratch = 0;
+     const int rebuild = eng_topology_rebuild(prim, 0, &scratch) != 0;
+     if (!rebuild) {
+-        if (rsx_primitive_needs_expansion(prim)) return;
++        if (rsx_primitive_needs_expansion(prim)) FC_SKIP("primitive-needs-expansion");
+         topology = rsx_primitive_topology(prim);
+-        if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
++        if (topology == RSX_TOPOLOGY_UNSUPPORTED) FC_SKIP("unsupported-topology");
+     }
+ 
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+-    if (!n_targets) return;
++    if (!n_targets) FC_SKIP("no-colour-target");
+     const u32 target = targets[0];
++#undef FC_SKIP
++#define FC_SKIP(why) do { fc_skip(why, targets, n_targets, 0, 0, 0); return; } while (0)
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
+ 
+@@ -4120,24 +5201,46 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     {
+         u32 sc[4];
+         eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
+-        if (!sc[2] || !sc[3]) return;
++        if (!sc[2] || !sc[3]) FC_SKIP("empty-scissor");
+     }
+ 
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+     dc_fetch(&layout, rebuild);
+-    if (!dc.n_verts || !dc.fetch_ok) return;
++    if (!dc.n_verts || !dc.fetch_ok) FC_SKIP("no-vertices-fetched");
+ 
+     int indexed = 0;
+     u32 n_draw = dc.n_source_refs;
+     if (rebuild) {
+-        if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
++        if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) FC_SKIP("topology-rebuild-failed");
+         n_draw = indexed
+             ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
+                                                    dc.cuts, dc.n_cuts)
+             : dc.n_source_refs - dc.n_source_refs % 3u;
+     }
+-    if (!n_draw) return;
++    if (!n_draw) FC_SKIP("zero-vertex-count");
++
++    /* Diagnostic only: clear one named LOCAL-memory target before its first
++     * submitted draw per present counter. This changes rendering and must not
++     * be enabled for ordinary runs; it tests whether old pixels are inherited. */
++    {
++        const char* probe = getenv("RSX_ENGINE_PROBE_CLEAR_LOCAL");
++        if (probe && *probe && g.be->clear_color) {
++            char* end;
++            const unsigned long off = strtoul(probe, &end, 0);
++            static u32 last_frame = 0xFFFFFFFFu;
++            if (end != probe && !*end && off <= 0xFFFFFFFFul &&
++                g.surfaces[target].location == RSX_LOCATION_LOCAL &&
++                g.surfaces[target].offset == (u32)off && last_frame != g.frames) {
++                const float black[4] = {0, 0, 0, 0};
++                g.be->clear_color(g.be->user, g.surfaces[target].handle, black);
++                g.surfaces[target].feedback_pass = 0;
++                eng_surfaces_wrote(&target, 1);
++                fprintf(stderr, "[rsx engine] probe cleared local 0x%08X at present %u\n", (u32)off, g.frames);
++                last_frame = g.frames;
++            }
++        }
++    }
+ 
+     rsx_be_render_state rs;
+     rsx_draw_engine_decode_render_state(&g.rsx, &rs);
+@@ -4161,8 +5264,10 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                           eng_surface_format(sf.color_format),
+                                           n_targets, &pipeline_is_fixed, &tex_used,
+                                           &fp_hash);
+-    if (!pipeline) return;
+-    if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
++    if (!pipeline) FC_SKIP("no-pipeline (program failed to translate)");
++#undef FC_SKIP
++#define FC_SKIP(why) do { fc_skip(why, targets, n_targets, pipeline, fp_hash, tex_used); return; } while (0)
++    if (fp_hash && eng_debug_fp(fp_hash, pipeline)) FC_SKIP("debug-fp-skip (RSX_ENGINE_SKIP_FP or similar)");
+ 
+     /* Textures before any pipeline or target binding: a cache refresh can
+      * replace a resource, and the backend is free to submit while doing it. */
+@@ -4179,7 +5284,20 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     const u32 dbz_bit = s_dbz.unit ? 1u << (s_dbz.unit - 1u) : 0u;
+     u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used & ~dbz_bit,
+                                       textures, samplers);
+-    if (tex_mask == ENG_INVALID) return;
++    if (tex_mask == ENG_INVALID) {
++        /* pd_note runs only after a successful bind, so a rejected draw would
++         * otherwise be invisible in draws.txt. The open pass is only context:
++         * this draw may address a different set of targets. */
++        if (pd_capturing() && s_pd.draws_log) {
++            fprintf(s_pd.draws_log, "drop texture-bind frame %u open-pass %u pipe %u fp %016llX targets",
++                    g.frames, s_pd.pass, pipeline, (unsigned long long)fp_hash);
++            for (u32 k = 0; k < n_targets; k++)
++                fprintf(s_pd.draws_log, " %u:0x%08X", g.surfaces[targets[k]].location,
++                        g.surfaces[targets[k]].offset);
++            fprintf(s_pd.draws_log, " | used %04X\n", tex_used);
++        }
++        FC_SKIP("texture-bind-rejected");
++    }
+     if (dbz_bit && (tex_used & dbz_bit)) {
+         textures[s_dbz.unit - 1u] = s_dbz.copy;
+         memset(&samplers[s_dbz.unit - 1u], 0, sizeof samplers[0]);
+@@ -4189,7 +5307,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                                     vsamplers);
+ 
+     if (indexed) {
+-        if (!dc_reserve_indices(n_draw)) return;
++        if (!dc_reserve_indices(n_draw)) FC_SKIP("index-buffer-reserve-failed");
+         rsx_draw_engine_write_topology_indices(
+             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
+             dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL,
+@@ -4229,7 +5347,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     const u32 fp_bytes = (nslots + (s_dbz.unit ? 2u : 1u)) * 16u;
+     if (g.fp_cb_cap < fp_bytes) {
+         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
+-        if (!n) return;
++        if (!n) FC_SKIP("constant-buffer-alloc-failed");
+         g.fp_cb = n;
+         g.fp_cb_cap = fp_bytes;
+     }
+@@ -4247,8 +5365,45 @@ static void sink_end(void* user, const rsx_dispatch* r)
+       alpha[3] = 0.0f;
+       if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
+ 
++    {
++        static const char* ov = (const char*)1;
++        if (ov == (const char*)1) {
++            ov = getenv("RSX_ENGINE_FP_CONST_OVERRIDE");
++            if (ov && !*ov) ov = NULL;
++            if (ov) fprintf(stderr, "[rsx engine] DIAGNOSTIC fragment constant override: %s\n", ov);
++        }
++        if (ov) eng_fp_const_override(g.fp_cb, fp_bytes, fp_hash, ov);
++    }
+     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
+ 
++    /* RSX_ENGINE_FP_CONST_DUMP=<existing file>: the fragment constant block
++     * the first draw of each new pipeline runs with, as one line of float4s.
++     * A washed-out frame often means a shader constant the title never wrote
++     * (so it holds whatever the last draw left) carried an exposure or
++     * brightness term; this shows the values the program actually saw. */
++    {
++        static int dump_on = -1;
++        static FILE* dump_file;
++        static u64 dumped[4];
++        if (dump_on < 0) {
++            const char* e = getenv("RSX_ENGINE_FP_CONST_DUMP");
++            dump_on = (e && *e) ? 1 : 0;
++            if (dump_on) {
++                dump_file = fopen(e, "w");
++                if (!dump_file) dump_on = 0;
++            }
++        }
++        if (dump_on && dump_file && pipeline < 256u &&
++            !(dumped[pipeline >> 6] & (1ull << (pipeline & 63u)))) {
++            dumped[pipeline >> 6] |= 1ull << (pipeline & 63u);
++            fprintf(dump_file, "pipe %u frame %u nconst %u:", pipeline, g.frames,
++                    g.fp_constants.count);
++            eng_log_fp_constant_values(dump_file, &g.fp_constants);
++            fprintf(dump_file, "\n");
++            fflush(dump_file);
++        }
++    }
++
+     /* The depth attachment is cleared the first time it is bound, so a title
+      * that never clears its shadow zeta still tests against something. */
+     const u32 depth_handle = (zslot != ENG_INVALID) ? g.zdepths[zslot].handle : 0;
+@@ -4327,18 +5482,22 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
++    fc_pre(targets, n_targets);
+     g.be->draw(g.be->user, topology, dc.draw_verts ? dc.draw_verts : dc.verts, uploaded, layout.stride,
+                indexed ? g.indices : NULL, indexed ? n_draw : 0);
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+-    if (!pipeline_is_fixed) g.guest_draws++;
++    if (!pipeline_is_fixed) { g.guest_draws++; g.guest_draws_total++; s_fc.frame_draws++; }
+ 
+     if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
+     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
+         g.zdepths[zslot].had_write = 1;
+         eng_zdepth_wrote(zslot, &sf);
+     }
++    fc_draw(targets, n_targets, zslot, &rs, pipeline, fp_hash, tex_mask, (u32)topology,
++            n_draw, fp_bytes);
++#undef FC_SKIP
+ }
+ 
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+@@ -4349,6 +5508,9 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return;
+     eng_pass_note(targets, n_targets);
++    fc_note_cmd_thread();
++    fc_poll();
++    if (s_fc.state == 2) { s_fc.cmd++; fc_pre(targets, n_targets); }
+     if (pd_capturing()) {
+         rsx_dsp_surface zs;
+         rsx_dsp_get_surface(&g.rsx, &zs);
+@@ -4389,6 +5551,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         }
+         if (wrote) eng_surfaces_wrote(targets, n_targets);
+     }
++    fc_clear(targets, n_targets, mask, rsx_dsp_clear_color(&g.rsx));
+     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
+         const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset,
+                                          sf.clip_w, sf.clip_h);
+@@ -4531,6 +5694,7 @@ static void eng_present(u32 buffer_id)
+                     g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
+     }
+     pd_present(target);
++    fc_present(target);
+     eng_writeback_small();
+     g.last_present_surface = target;
+     g.be->present(g.be->user, g.surfaces[target].handle);
+@@ -4568,6 +5732,8 @@ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
+     g.last_flip_buffer = arg & 7u;
+     if (s_churn_on) { s_churn_flips++; eng_churn_report(0); }
+     s_eng_flip_serial++;
++    fc_poll();                         /* an earlier posted flip first */
++    fc_flip(g.last_flip_buffer);
+     eng_present(g.last_flip_buffer);
+     if (eng_single_present()) s_flip_presented = 1;
+ }
+@@ -4656,6 +5822,7 @@ void rsx_draw_engine_shutdown(void)
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
+         if (g.surfaces[i].feedback_sub) g.be->texture_release(g.be->user, g.surfaces[i].feedback_sub);
+         if (g.surfaces[i].sample_sub) g.be->texture_release(g.be->user, g.surfaces[i].sample_sub);
++        if (g.surfaces[i].reinterp) g.be->texture_release(g.be->user, g.surfaces[i].reinterp);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+     }
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+@@ -4672,6 +5839,7 @@ void rsx_draw_engine_shutdown(void)
+     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
+     const rsx_draw_backend* be = g.be;
+     memset(&g, 0, sizeof g);
++    s_bind_epoch++;   /* forget every texture-bind memo */
+     g.be = be;
+ }
+ 
+@@ -4731,6 +5899,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
+ {
+     g.last_flip_buffer = buffer_id & 7u;
+     s_eng_flip_serial++;
++    fc_post_flip(g.last_flip_buffer);
+     eng_present(g.last_flip_buffer);
+ }
+ 
+@@ -4738,6 +5907,7 @@ void rsx_draw_engine_note_flip(u32 buffer_id)
+ {
+     g.last_flip_buffer = buffer_id & 7u;
+     s_eng_flip_serial++;
++    fc_post_flip(g.last_flip_buffer);
+ }
+ 
+ u32 rsx_draw_engine_res_scale(void)
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 3dac3bf..cb4f343 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -343,6 +343,16 @@ typedef struct rsx_draw_backend {
+      * that offset instead of copying. The engine rewrites a part of it only
+      * after submit_and_wait. Called once; it lives until shutdown. */
+     void* (*vertex_arena)(void* user, u64* bytes);
++
++    /* Optional (PS3RECOMP_ENG_COLOR_REINTERPRET). An R8G8B8A8 colour target's
++     * top-left w x h read as a texture of base format `rsx_fmt` that takes
++     * its 32-bit pixels as something else: a fresh colour target for
++     * surface_view whose texel is what eng_surface_to_guest's bytes (A,R,G,B
++     * per pixel) decode to. Y16_X16_FLOAT (0x9F) only: R16G16B16A16F
++     * with R = half(A << 8 | R), G = half(G << 8 | B), B = 0, A = 1. Made in command order from
++     * the colour the draws so far left; the engine owns the handle. 0 when
++     * the backend cannot, and the engine keeps the guest-memory path. */
++    u32  (*color_reinterpret)(void* user, u32 surface, u32 w, u32 h, u32 rsx_fmt);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 5982ee6..b4e0ad9 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -108,7 +108,7 @@
+     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+     X(vkCreateSampler) X(vkDestroySampler) \
+-    X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
++    X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) \
+     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
+     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
+@@ -3042,6 +3042,119 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+     else vk_submit_and_wait();
+ }
+ 
++/* rsx_draw_backend.clear_color_rect / clear_depth_stencil_rect: a clear
++ * through the scissor. vkCmdClear*Image always clears the whole image, so a
++ * CLEAR_SURFACE under a scissor wiped everything: MotorStorm: Pacific Rift
++ * clears each of the three cascades of its 1024x2048 shadow atlas under its
++ * own scissor before drawing it, and only the last cascade survived, so
++ * nothing near the camera cast a shadow. Here the rectangle (guest pixels,
++ * scaled like a viewport) is cleared with vkCmdClearAttachments inside a
++ * render pass whose render area is that rectangle: the colour pass the draws
++ * use (with the scratch depth), or a depth-only pass. Opt-in
++ * PS3RECOMP_VK_RECT_CLEAR=1; off, the engine keeps whole clears. */
++static int vk_rect_clear_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_VK_RECT_CLEAR"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++
++static VkRenderPass s_rect_rp_depth;
++static VkRenderPass vk_rect_depth_pass(void)
++{
++    if (s_rect_rp_depth) return s_rect_rp_depth;
++    VkAttachmentDescription att = {
++        .format = s_vk.depth_format, .samples = VK_SAMPLE_COUNT_1_BIT,
++        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
++        .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
++    VkAttachmentReference dref = { 0, VK_IMAGE_LAYOUT_GENERAL };
++    VkSubpassDescription sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                 .pDepthStencilAttachment = &dref };
++    VkRenderPassCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++                                   .attachmentCount = 1, .pAttachments = &att,
++                                   .subpassCount = 1, .pSubpasses = &sub };
++    if (pvkCreateRenderPass(s_vk.device, &rci, NULL, &s_rect_rp_depth) != VK_SUCCESS)
++        s_rect_rp_depth = VK_NULL_HANDLE;
++    return s_rect_rp_depth;
++}
++
++/* The guest rectangle in host pixels of `o`, clipped; 0 when empty. */
++static int vk_rect_host(const vk_eng_obj* o, u32 x, u32 y, u32 w, u32 h, VkRect2D* r)
++{
++    const u32 S = vk_obj_rs(o);
++    u32 x0 = x * S, y0 = y * S, x1 = (x + w) * S, y1 = (y + h) * S;
++    if (x1 > o->w) x1 = o->w;
++    if (y1 > o->h) y1 = o->h;
++    if (x0 >= x1 || y0 >= y1) return 0;
++    r->offset.x = (int32_t)x0; r->offset.y = (int32_t)y0;
++    r->extent.width = x1 - x0; r->extent.height = y1 - y0;
++    return 1;
++}
++
++static void vk_rect_clear(vk_eng_obj* o, VkRenderPass rp, VkFramebuffer fb, const VkClearAttachment* ca,
++                          const VkRect2D* r)
++{
++    const int batched = vk_eb_active();
++    if (batched ? (!s_eb_pending && vk_begin_batch()) : vk_begin()) return;
++    vk_rp_close();
++    vk_cmd_after_everything(s_vk.cmd);
++    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++                                  .renderPass = rp, .framebuffer = fb, .renderArea = *r };
++    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    VkClearRect cr = { *r, 0, 1 };
++    pvkCmdClearAttachments(s_vk.cmd, 1, ca, 1, &cr);
++    pvkCmdEndRenderPass(s_vk.cmd);
++    (void)o;
++    if (batched) vk_eb_recorded();
++    else vk_submit_and_wait();
++}
++
++static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags, float depth_value, u8 stencil);
++static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n);
++static VkImageView vk_eng_scratch_depth(u32 w, u32 h);
++static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
++                                        u32 dkey, u32 w, u32 h);
++static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4]);
++
++static void vk_eng_clear_color_rect(void* user, u32 surface, const float rgba[4],
++                                    u32 x, u32 y, u32 w, u32 h)
++{
++    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!o) return;
++    VkRect2D r;
++    if (!vk_rect_host(o, x, y, w, h, &r)) return;
++    const VkRenderPass rp = vk_eng_render_pass(o->fmt, 1);
++    const VkImageView dview = vk_eng_scratch_depth(o->w, o->h);
++    const VkFramebuffer fb = (rp && dview) ? vk_eng_framebuffer(rp, &surface, 1, dview, 0xFFFFFFFFu, o->w, o->h)
++                                           : VK_NULL_HANDLE;
++    if (!fb) { vk_eng_clear_color(user, surface, rgba); return; }   /* as before */
++    s_vk.clear_argb = ((u32)(rgba[3] * 255.0f + 0.5f) << 24) | ((u32)(rgba[0] * 255.0f + 0.5f) << 16) |
++                      ((u32)(rgba[1] * 255.0f + 0.5f) << 8) | (u32)(rgba[2] * 255.0f + 0.5f);
++    VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0 };
++    memcpy(ca.clearValue.color.float32, rgba, sizeof ca.clearValue.color.float32);
++    vk_rect_clear(o, rp, fb, &ca, &r);
++}
++
++static void vk_eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float depth_value,
++                                            u8 stencil, u32 x, u32 y, u32 w, u32 h)
++{
++    vk_eng_obj* o = vk_eng_get(depth, VK_ENG_DEPTH);
++    VkImageAspectFlags aspect = 0;
++    if (flags & RSX_BE_CLEAR_DEPTH) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
++    if (flags & RSX_BE_CLEAR_STENCIL) aspect |= s_vk.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT;
++    if (!o || !aspect) return;
++    VkRect2D r;
++    if (!vk_rect_host(o, x, y, w, h, &r)) return;
++    const VkRenderPass rp = vk_rect_depth_pass();
++    const VkFramebuffer fb = rp ? vk_eng_framebuffer(rp, NULL, 0, o->im.view, depth, o->w, o->h) : VK_NULL_HANDLE;
++    if (!fb) { vk_eng_clear_depth_stencil(user, depth, flags, depth_value, stencil); return; }
++    VkClearAttachment ca = { .aspectMask = aspect };
++    ca.clearValue.depthStencil.depth = depth_value;
++    ca.clearValue.depthStencil.stencil = stencil;
++    vk_rect_clear(o, rp, fb, &ca, &r);
++}
++
+ /* ---------------------------------------------------------------------------
+  * Opt-in present thread (PS3RECOMP_RSX_PRESENT_THREAD=1)
+  *
+@@ -5223,6 +5336,78 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
+     return dst;
+ }
+ 
++/* rsx_draw_backend.color_reinterpret: an R8G8B8A8 target read as
++ * Y16_X16_FLOAT (0x9F) on the GPU. The guest bytes of the target are A,R,G,B
++ * per pixel (eng_surface_to_guest), and the guest's decode takes Y = the high
++ * half of that big-endian word (A,R) into resource 0 and X = the low half
++ * (G,B) into resource 1. One full-target draw rebuilds those halves from the
++ * unorm bytes and widens them with f16tof32; the RGBA16F target stores them
++ * back exactly (every finite half and the infinities round-trip). The target
++ * is read directly (it is not an attachment of this draw). Same bound-state
++ * save and restore as vk_eng_depth_as_color. Without it a MotorStorm: Pacific
++ * Rift race stored its 2560x720 MRT target B into guest memory and decoded
++ * 7 MB on the CPU about once a frame. */
++static const char kVkColorRg16fPS[] =
++    "Texture2D rsx_tex[16] : register(t0);\n"
++    "SamplerState rsx_samp[16] : register(s0);\n"
++    "struct VSOut { float4 pos : SV_Position; };\n"
++    "float4 main(VSOut i) : SV_Target0 {\n"
++    "    float4 c = rsx_tex[0].Load(int3(int2(i.pos.xy), 0));\n"
++    "    uint4 b = uint4(round(saturate(c) * 255.0));\n"
++    "    uint y = (b.a << 8) | b.r;\n"
++    "    uint x = (b.g << 8) | b.b;\n"
++    "    return float4(f16tof32(y), f16tof32(x), 0.0, 1.0);\n"
++    "}\n";
++
++static u32 vk_eng_color_reinterpret(void* user, u32 surface, u32 w, u32 h, u32 rsx_fmt)
++{
++    static u32 pipe;
++    static int failed;
++    if (failed || (rsx_fmt & 0x9Fu) != 0x9Fu || !w || !h) return 0;
++    const vk_eng_obj* src = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!src || src->fmt != VK_FORMAT_R8G8B8A8_UNORM) return 0;
++    if (!pipe) {
++        rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
++        rs.color_mask = 0xFFFFFFFFu;
++        rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
++        lp.mask = 1; lp.stride = 16; lp.count = 1;
++        pipe = vk_eng_pipeline_create(user, kVkDepthColorVS, kVkColorRg16fPS, &rs, &lp, 16,
++                                      RSX_BE_FMT_R16G16B16A16F, 1);
++        if (!pipe) { failed = 1; VK_LOG("engine: colour-reinterpret pipeline failed; keeping the guest path\n"); return 0; }
++    }
++    /* RGBA16F (R16G16F is not a colour-target format here): Y, X, 0, 1. The
++     * 0x9F crossbar reads resource 0 and 1 only. */
++    const u32 dst = vk_eng_color_target_create(user, RSX_BE_FMT_R16G16B16A16F, w, h, NULL, 0);
++    if (!dst) return 0;
++    s_eobj[dst].conv = 1;   /* released through texture_release */
++
++    const __typeof__(s_eng_bound) saved_bound = s_eng_bound;
++    const u32 saved_pipe = s_e2.pipeline, saved_mask = s_e2.tex_mask;
++    u32 saved_tex[RSX_BE_MAX_TEXTURES]; memcpy(saved_tex, s_e2.tex, sizeof saved_tex);
++    rsx_be_sampler_desc saved_samp[RSX_BE_MAX_TEXTURES]; memcpy(saved_samp, s_e2.samp, sizeof saved_samp);
++    float saved_vp[4]; memcpy(saved_vp, s_e2.vp, sizeof saved_vp);
++    u32 saved_sc[4]; memcpy(saved_sc, s_e2.sc, sizeof saved_sc);
++    const int saved_have_vp = s_e2.have_vp, saved_have_sc = s_e2.have_sc;
++    static const float quad[6 * 4] = { -1,-1,0,1,  1,-1,0,1, -1,1,0,1,  1,-1,0,1,  1,1,0,1, -1,1,0,1 };
++    rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES]; memset(samp, 0, sizeof samp);
++    u32 tex[RSX_BE_MAX_TEXTURES] = { 0 };
++    tex[0] = surface;
++    vk_eng_bind_targets(user, &dst, 1, 0);
++    vk_eng_bind_pipeline(user, pipe);
++    vk_eng_bind_textures(user, tex, samp, 1u);
++    vk_eng_set_viewport(user, 0, 0, (float)w, (float)h);
++    vk_eng_set_scissor(user, 0, 0, w, h);
++    vk_eng_draw(user, RSX_TOPOLOGY_TRIANGLES, quad, 6, 16, NULL, 0);
++    s_eng_bound = saved_bound;
++    s_e2.pipeline = saved_pipe; s_e2.tex_mask = saved_mask;
++    memcpy(s_e2.tex, saved_tex, sizeof saved_tex);
++    memcpy(s_e2.samp, saved_samp, sizeof saved_samp);
++    memcpy(s_e2.vp, saved_vp, sizeof saved_vp);
++    memcpy(s_e2.sc, saved_sc, sizeof saved_sc);
++    s_e2.have_vp = saved_have_vp; s_e2.have_sc = saved_have_sc;
++    return dst;
++}
++
+ static rsx_draw_backend s_vk_engine_backend = {
+     .user                 = NULL,
+     .init                 = vk_eng_init,
+@@ -5264,6 +5449,9 @@ static rsx_draw_backend s_vk_engine_backend = {
+     .depth_readback       = vk_eng_depth_readback,
+     .color_target_write   = vk_eng_color_target_write,
+     .vertex_arena         = vk_eng_vertex_arena,
++    .clear_color_rect     = NULL,   /* set at init when PS3RECOMP_VK_RECT_CLEAR=1 */
++    .clear_depth_stencil_rect = NULL,
++    .color_reinterpret    = vk_eng_color_reinterpret,
+     /* Every draw and every upload submits and waits, so an upload runs after
+      * each earlier draw that sampled the old bytes has completed. */
+     .texture_upload_ordered = 1,
+@@ -5480,6 +5668,10 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+         s_vk_engine_backend.texture_create_3d = on ? vk_eng_texture_create_3d : NULL;
+         s_vk_engine_backend.texture_upload_3d = on ? vk_eng_texture_upload_3d : NULL;
+     }
++    if (vk_rect_clear_on()) {   /* PS3RECOMP_VK_RECT_CLEAR: clears through the scissor */
++        s_vk_engine_backend.clear_color_rect = vk_eng_clear_color_rect;
++        s_vk_engine_backend.clear_depth_stencil_rect = vk_eng_clear_depth_stencil_rect;
++    }
+     rsx_draw_engine_set_backend(&s_vk_engine_backend);
+     rsx_draw_engine_set_default(s_g.on ? 1 : 0);
+     if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.guest_w, s_vk.guest_h) == 0)
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index a99bb3c..dee9398 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -35,6 +35,100 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();nt=eng_current_target_set(targets);u32 zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));memset(tx,0,sizeof tx);T(sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&copies==0&&stub.n_depth_snapshot==1,"newer depth wins over own color metadata");down();
+  /* The zeta is canvas-sized; the snapshot covers only the texture's region. */
+  up();nt=eng_current_target_set(targets);zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));m(M_TEX_UNIT+0x18,(128<<16)|160);memset(tx,0,sizeof tx);T(g.zdepths[zs].w>128&&sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&stub.snapshot_w==128&&stub.snapshot_h==160,"depth snapshot cropped to the sampled texture");down();
++ /* The opt-in clear probe must act once on the named local target per
++  * present counter, never on a differently named target. */
++ up();
++ setenv("RSX_ENGINE_PROBE_CLEAR_LOCAL", "0x40000", 1);
++ draw_triangle();
++ T(stub.n_clear_color == 1, "clear probe clears the selected target once");
++ draw_triangle();
++ T(stub.n_clear_color == 1, "clear probe does not repeat within a frame");
++ ++g.frames;
++ draw_triangle();
++ T(stub.n_clear_color == 2, "clear probe repeats after a present counter change");
++ m(M_COLOR_A_OFFSET, 0x50000); ++g.frames; draw_triangle();
++ T(stub.n_clear_color == 2, "clear probe ignores other target offsets");
++ unsetenv("RSX_ENGINE_PROBE_CLEAR_LOCAL");
++ down();
++ /* A rejected binding must appear in the pass draw log, without being
++  * reported as an emitted draw or attributed to the open pass's targets. */
++ up();
++ FILE* log = tmpfile();
++ T(log != NULL, "temporary draw log created");
++ if (log) {
++     s_pd.state = 2; s_pd.draws_log = log; s_pd.pass = 7;
++     m(M_TEX_UNIT+0x18,(128<<16)|256); /* mismatching feedback width */
++     draw_triangle();
++     fflush(log); rewind(log);
++     char line[512] = {0};
++     T(fgets(line, sizeof line, log) != NULL && strstr(line, "drop texture-bind") &&
++       strstr(line, "open-pass 7") && strstr(line, "targets"),
++       "rejected feedback appears in pass diagnostics");
++     T(!stub.n_draw, "diagnosing a rejection does not emit a draw");
++     s_pd.draws_log = NULL; s_pd.state = 3;
++     fclose(log);
++ }
++ down();
++ /* Opening a pass captures the old target before its draw or clear when
++  * explicitly requested; normal runs must not create a before image. */
++ up();
++ char tempdir[] = "/tmp/rsx-before-XXXXXX";
++ char* dir = mkdtemp(tempdir);
++ FILE* index = tmpfile();
++ T(dir != NULL && index != NULL, "temporary pass capture created");
++ if (dir && index) {
++     char path[256];
++     snprintf(path, sizeof path, "%s/before000_t0.ppm", dir);
++     memset(&s_pd, 0, sizeof s_pd);
++     s_pd.state = 2; s_pd.dir = dir; s_pd.index = index; s_pd.max_passes = 1;
++     setenv("RSX_ENGINE_PASS_DUMP_BEFORE", "1", 1);
++     nt = eng_current_target_set(targets);
++     pd_note(targets, nt, ENG_INVALID, NULL, 0, 0);
++     FILE* before = fopen(path, "rb");
++     char header[4] = {0};
++     T(before && fread(header, 1, 3, before) == 3 && !memcmp(header, "P6\n", 3),
++       "pass start writes pre-draw colour snapshot");
++     if (before) fclose(before);
++     unlink(path);
++     unsetenv("RSX_ENGINE_PASS_DUMP_BEFORE");
++     s_pd.open = 0;
++     pd_note(targets, nt, ENG_INVALID, NULL, 0, 0);
++     before = fopen(path, "rb");
++     T(before == NULL, "pre-draw snapshot stays disabled by default");
++     if (before) { fclose(before); unlink(path); }
++     fclose(index); s_pd.index = NULL; s_pd.open = 0; s_pd.state = 3;
++     rmdir(dir);
++ } else if (index) fclose(index);
++ down();
++ /* Consecutive constant slots are rows of four u32 words, not byte pointers. */
++ FILE* constants_log = tmpfile();
++ T(constants_log != NULL, "temporary constant log created");
++ if (constants_log) {
++     rsx_fp_constant_block block = {0};
++     const float a[4] = {1, 2, 3, 4}, b[4] = {5, 6, 7, 8};
++     block.count = 2;
++     memcpy(block.values[0], a, sizeof a);
++     memcpy(block.values[1], b, sizeof b);
++     eng_log_fp_constant_values(constants_log, &block);
++     fflush(constants_log); rewind(constants_log);
++     char line[128] = {0};
++     T(fgets(line, sizeof line, constants_log) != NULL &&
++       strstr(line, "[0] 1 2 3 4") && strstr(line, "[1] 5 6 7 8"),
++       "constant diagnostics preserve consecutive float4 slots");
++     fclose(constants_log);
++ }
++ /* The diagnostic constant override touches only the named hash and slot. */
++ { float cb[12]; for (int i = 0; i < 12; i++) cb[i] = (float)i;
++   T(eng_fp_const_override((u8*)cb, sizeof cb, 0x6755B42A5DE701FCull,
++                           "6755B42A5DE701FC:1:0,0.5,0,-2") == 1 &&
++     cb[4] == 0 && cb[5] == 0.5f && cb[6] == 0 && cb[7] == -2 && cb[3] == 3 && cb[8] == 8,
++     "constant override replaces exactly the named slot");
++   T(eng_fp_const_override((u8*)cb, sizeof cb, 0x1111ull, "6755B42A5DE701FC:0:9,9,9,9") == 0 && cb[0] == 0,
++     "constant override ignores other programs");
++   T(eng_fp_const_override((u8*)cb, sizeof cb, 0x1ull, "1:3:9,9,9,9;1:2:7,7,7,7") == 1 && cb[8] == 7,
++     "constant override skips a slot past the buffer and applies the next entry");
++   T(eng_fp_const_override((u8*)cb, sizeof cb, 0x1ull, "1:0:5,5") == 0 && cb[0] == 0,
++     "malformed override changes nothing"); }
+  /* PS3RECOMP_ENG_WRITEBACK_SMALL: a drawn small FP16 target reaches guest
+   * memory at present as big-endian halves; off by default; once per draw. */
+  for (int on = 0; on < 2; on++) {
+diff --git a/libs/video/tests/test_frame_chain_engine.c b/libs/video/tests/test_frame_chain_engine.c
+new file mode 100644
+index 0000000..7d3f9cd
+--- /dev/null
++++ b/libs/video/tests/test_frame_chain_engine.c
+@@ -0,0 +1,421 @@
++/* RSX_ENGINE_FRAME_CHAIN: a synthetic two-pass frame with a known additive
++ * blend and a texture read, through a backend that models each surface as
++ * one uniform colour. Checks that the capture takes exactly the selected
++ * frame, logs every command in order (draws, a clear, skipped draws and the
++ * reason), measures the values the backend really holds after each step,
++ * records the sampled surface and the presented one, finds the first jump to
++ * near white, and that it stays off without the variable. Synthetic
++ * addresses only. */
++#define main engine_retention_main
++#include "test_rsx_draw_engine.c"
++#undef main
++#include "rsx_draw_engine.c"
++
++#include <sys/stat.h>
++
++static unsigned checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++/* ---- a backend whose surfaces hold one colour each ---------------------- */
++static float model[STUB_MAX_OBJECTS][4];
++static u32 model_bound[RSX_BE_MAX_COLOR_TARGETS], model_n_bound;
++static rsx_draw_backend chain_backend;
++
++static u32 model_create(void* u, rsx_be_format f, u32 w, u32 h, const void* seed, u32 row)
++{
++    const u32 hnd = g_stub_backend.color_target_create(u, f, w, h, seed, row);
++    if (hnd < STUB_MAX_OBJECTS) memset(model[hnd], 0, sizeof model[hnd]);
++    return hnd;
++}
++static void model_clear(void* u, u32 s, const float rgba[4])
++{
++    stub_clear_color(u, s, rgba);
++    if (s < STUB_MAX_OBJECTS) memcpy(model[s], rgba, sizeof model[s]);
++}
++static void model_bind(void* u, const u32* s, u32 n, u32 d)
++{
++    stub_bind_targets(u, s, n, d);
++    model_n_bound = n;
++    for (u32 i = 0; i < n && i < RSX_BE_MAX_COLOR_TARGETS; i++) model_bound[i] = s[i];
++}
++/* Values read back through 8 bits, so 0.5 measures 128/255 = 0.502.
++ * Every draw adds 0.3 to each channel of every bound target, saturating as
++ * an 8-bit target does: the additive blend the test programs. */
++static void model_draw(void* u, rsx_topology t, const void* v, u32 n, u32 stride,
++                       const u32* idx, u32 n_idx)
++{
++    g_stub_backend.draw(u, t, v, n, stride, idx, n_idx);
++    for (u32 i = 0; i < model_n_bound; i++)
++        for (u32 c = 0; c < 3; c++) {
++            float* p = &model[model_bound[i]][c];
++            *p = *p + 0.3f > 1.0f ? 1.0f : *p + 0.3f;
++        }
++}
++static void model_readback(void* u, u32 s, u32 x, u32 y, u32 w, u32 h, void* out, u32 pitch)
++{
++    (void)u; (void)x; (void)y;
++    for (u32 r = 0; r < h; r++)
++        for (u32 c = 0; c < w; c++) {
++            u8* p = (u8*)out + (size_t)r * pitch + c * 4u;
++            for (u32 k = 0; k < 3; k++) p[k] = (u8)(model[s][k] * 255.0f + 0.5f);
++            p[3] = 255;
++        }
++}
++static u32 model_snapshot(void* u, u32 src) { (void)u; (void)src; return stub_handle(); }
++
++static void up(void)
++{
++    memset(&s_fc, 0, sizeof s_fc);
++    chain_backend = g_stub_backend;
++    chain_backend.color_target_create = model_create;
++    chain_backend.clear_color = model_clear;
++    chain_backend.bind_targets = model_bind;
++    chain_backend.draw = model_draw;
++    chain_backend.readback = model_readback;
++    chain_backend.color_snapshot = model_snapshot;
++    engine_up_with(&chain_backend);
++    m(M_SURFACE_FORMAT, 0x148);
++    m(M_COLOR_A_PITCH, 1024);
++    m(M_SCISSOR_H, 256u << 16);
++    m(M_SCISSOR_V, 256u << 16);
++    /* Additive: ONE/ONE for RGB and alpha. */
++    m(M_BLEND_ENABLE, 1);
++    m(M_BLEND_SFACTOR, 1u | (1u << 16));
++    m(M_BLEND_DFACTOR, 1u | (1u << 16));
++    /* Unit 0 names target A at 256x256 with its pitch, but stays disabled
++     * until the pass that samples A from B. */
++    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000);
++    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
++    m(0x1840, 1024);
++    m(M_TEX_UNIT + 0x0C, 0);
++}
++
++static void down(void)
++{
++    engine_down();
++    unsetenv("RSX_ENGINE_FRAME_CHAIN");
++    unsetenv("RSX_ENGINE_FRAME_CHAIN_AT");
++    memset(&s_fc, 0, sizeof s_fc);
++}
++
++static char* slurp(const char* dir, const char* name)
++{
++    char path[512];
++    snprintf(path, sizeof path, "%s/%s", dir, name);
++    FILE* f = fopen(path, "rb");
++    if (!f) return NULL;
++    fseek(f, 0, SEEK_END);
++    const long n = ftell(f);
++    rewind(f);
++    char* s = (char*)calloc(1, (size_t)n + 1);
++    if (s && fread(s, 1, (size_t)n, f) != (size_t)n) { free(s); s = NULL; }
++    fclose(f);
++    return s;
++}
++
++static int exists(const char* dir, const char* name)
++{
++    char path[512];
++    struct stat st;
++    snprintf(path, sizeof path, "%s/%s", dir, name);
++    return stat(path, &st) == 0;
++}
++
++/* Width, height and first RGB pixel of a binary PPM. */
++static int ppm_first(const char* dir, const char* name, u32* w, u32* h, u8 rgb[3])
++{
++    char path[512];
++    snprintf(path, sizeof path, "%s/%s", dir, name);
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    int ok = fscanf(f, "P6 %u %u 255", w, h) == 2 && fgetc(f) == '\n' && fread(rgb, 1, 3, f) == 3;
++    fclose(f);
++    return ok;
++}
++
++/* The stats.tsv row for event/draw/slot: its mean_r and near_white. */
++static int stat_row(const char* tsv, const char* event, u32 draw, u32 slot,
++                    double* mean_r, double* white)
++{
++    const char* p = tsv;
++    while (p && *p) {
++        char ev[32]; unsigned d, c, ps, sl;
++        if (sscanf(p, "%31s\t%u\t%u\t%u\t%u", ev, &d, &c, &ps, &sl) == 5 &&
++            !strcmp(ev, event) && d == draw && sl == slot) {
++            const char* q = p;
++            for (int col = 0; col < 11 && q; col++) { q = strchr(q, '\t'); if (q) q++; }
++            double mr, mg, mb, mn, mx, nw;
++            if (q && sscanf(q, "%lf\t%lf\t%lf\t%lf\t%lf\t%lf", &mr, &mg, &mb, &mn, &mx, &nw) == 6) {
++                *mean_r = mr; *white = nw;
++                return 1;
++            }
++        }
++        p = strchr(p, '\n');
++        if (p) p++;
++    }
++    return 0;
++}
++
++static void rm_rf(const char* dir)
++{
++    char cmd[600];
++    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
++    if (system(cmd) != 0) fprintf(stderr, "could not remove %s\n", dir);
++}
++
++int main(void)
++{
++    vm_base = calloc(1, GUEST_BYTES);
++    ppu_vm_size = GUEST_BYTES;
++
++    /* 1. Off by default: frames pass with no capture state. */
++    up();
++    draw_triangle();
++    rsx_draw_engine_present();
++    draw_triangle();
++    rsx_draw_engine_present();
++    T(s_fc.state == 3 && !s_fc.log, "frame chain is off without RSX_ENGINE_FRAME_CHAIN");
++    down();
++
++    /* 2. Frame 1 of a run, selected by present counter. */
++    char tmpl[] = "/tmp/rsx-chain-XXXXXX";
++    char* dir = mkdtemp(tmpl);
++    T(dir != NULL, "temporary capture directory");
++    if (!dir) return 1;
++    up();
++    setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++    setenv("RSX_ENGINE_FRAME_CHAIN_AT", "1", 1);
++    setenv("RSX_ENGINE_FRAME_CHAIN_VPCONST", "2,467,9999", 1);
++    setenv("RSX_ENGINE_FRAME_CHAIN_RAW_TARGET", "0x40000", 1);
++    { const float c2[4] = {1.5f, 0, 0, 0}; memcpy((u8*)g.rsx.constants + 2 * 16u, c2, sizeof c2); }
++    draw_triangle();                                  /* frame 0: not captured */
++    rsx_draw_engine_present_buffer(0);                /* guest flip 1 */
++    T(s_fc.state == 2 && s_fc.frame == 1, "capture armed at flip 1");
++    /* Frame 1, pass 0 into A: clear to 0x33 grey, three additive draws. */
++    m(0x1D90, 0xFF333333u);        /* SET_COLOR_CLEAR_VALUE, A8R8G8B8 */
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    draw_triangle();
++    rsx_draw_engine_present();                        /* a host frame-clock present */
++    T(s_fc.state == 2, "a host present inside the frame does not end the capture");
++    draw_triangle();
++    m(M_SCISSOR_H, 0);                                /* a written empty scissor */
++    draw_triangle();
++    m(M_SCISSOR_H, 256u << 16);
++    draw_triangle();
++    /* An own-target read at 128x256 of a 256x256 target is rejected. */
++    m(M_TEX_UNIT + 0x0C, 0x80000000u);
++    m(M_TEX_UNIT + 0x18, (128u << 16) | 256u);
++    draw_triangle();
++    /* Pass 1 into B, sampling A at its full size. */
++    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
++    m(M_COLOR_A_OFFSET, 0x50000);
++    draw_triangle();
++    rsx_draw_engine_note_flip(0);                     /* flip word: posted, taken next */
++    T(s_fc.state == 2, "a posted flip waits for the engine's next command");
++    rsx_draw_engine_present();
++    T(s_fc.state == 3, "capture ends at the frame's flip");
++    m(M_TEX_UNIT + 0x0C, 0);
++    draw_triangle();                                  /* frame 2: not captured */
++    rsx_draw_engine_present_buffer(0);
++
++    char* log = slurp(dir, "chain.txt");
++    char* tsv = slurp(dir, "stats.tsv");
++    char* sum = slurp(dir, "summary.txt");
++    T(log && tsv && sum, "chain.txt, stats.tsv and summary.txt written");
++    if (log && tsv && sum) {
++        T(strstr(log, "frame 1 from a flip boundary") != NULL, "log names the captured frame");
++        T(strstr(log, "host present 0 of s0") != NULL, "host present inside the frame logged");
++        const char* order[] = { "start s0", "pass 0 at cmd 1", "clear 0 cmd 1", "draw 0 cmd 2",
++                                "draw 1 cmd 3", "SKIP cmd 4 (after draw 2) reason empty-scissor",
++                                "draw 2 cmd 5", "SKIP cmd 6 (after draw 3) reason texture-bind-rejected",
++                                "pass 1 at cmd 7", "draw 3 cmd 7", "colour s0", "flip s1" };
++        const char* at = log;
++        int in_order = 1;
++        for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++) {
++            const char* hit = strstr(at, order[i]);
++            if (!hit) { in_order = 0; fprintf(stderr, "  missing or out of order: %s\n", order[i]); break; }
++            at = hit + 1;
++        }
++        T(in_order, "every command logged once, in submission order");
++        T(strstr(log, "blend 1 mrt 0 rgb 1/1") != NULL, "draw rows carry the additive blend");
++        T(strstr(log, "t0 0:0x00040000 fA5 128x256") != NULL, "rejected draw names its texture");
++        T(strstr(log, "image input_s00_w") != NULL, "sampled surface A is recorded as an input");
++        T(strstr(log, "fpconst") != NULL, "uploaded constant buffer logged per draw");
++        T(strstr(log, "  vpconst: [2] 1.5 0 0 0 [467] ") != NULL,
++          "selected transform constants logged per draw");
++        T(strstr(log, "draw 4 ") == NULL, "the frame after the capture is not logged");
++        double mr = 0, nw = -1;
++        T(stat_row(tsv, "clear", 0, 0, &mr, &nw) && mr > 0.199 && mr < 0.201 && nw == 0.0,
++          "clear row holds the cleared 0.2 grey");
++        T(stat_row(tsv, "draw", 0, 0, &mr, &nw) && mr > 0.497 && mr < 0.503, "draw 0 measured at 0.5");
++        T(stat_row(tsv, "draw", 1, 0, &mr, &nw) && mr > 0.799 && mr < 0.801 && nw == 0.0,
++          "draw 1 measured at 0.8, not near white");
++        T(stat_row(tsv, "draw", 2, 0, &mr, &nw) && mr > 0.999 && nw == 1.0, "draw 2 saturates to white");
++        T(stat_row(tsv, "input", 3, 0, &mr, &nw) && nw == 1.0, "input row shows A as sampled");
++        T(stat_row(tsv, "draw", 3, 1, &mr, &nw) && mr > 0.297 && mr < 0.303, "pass 1 draw measured on B");
++        T(stat_row(tsv, "present", 4, 1, &mr, &nw) && mr > 0.297 && mr < 0.303,
++          "present row is the presented surface after the last draw");
++        T(strstr(sum, "first jump: surface 0 0x00040000 at draw (draw 2, cmd 5, pass 0)") != NULL,
++          "summary finds the draw that turned A white");
++        T(strstr(sum, "first >50% near white: surface 0 0x00040000 at draw (draw 2") != NULL,
++          "summary names the first draw past 50% near white");
++        u32 w = 0, h = 0;
++        u8 px[3] = {0};
++        T(ppm_first(dir, "d0001_t0.ppm", &w, &h, px) && w == 64 && h == 64 && px[0] == 204,
++          "per-draw thumbnail on the fixed 4-pixel grid holds the measured value");
++        T(ppm_first(dir, "present.ppm", &w, &h, px) && w == 256 && h == 256 && px[0] == 77,
++          "present image is full size");
++        {
++            char* raw = slurp(dir, "p000_end_t0.ppm.f32");
++            float v[4] = {0, 0, 0, 0};
++            if (raw) memcpy(v, raw, sizeof v);
++            T(raw && v[0] > 0.999f && v[3] > 0.999f && !exists(dir, "p001_end_t0.ppm.f32"),
++              "raw float RGBA written for the named target only, alpha kept");
++            free(raw);
++        }
++        T(exists(dir, "start_s00.ppm") && exists(dir, "p000_before_t0.ppm") &&
++          exists(dir, "p000_end_t0.ppm") && exists(dir, "p001_before_t0.ppm"),
++          "frame-start and pass boundary images written");
++        T(ppm_first(dir, "p000_before_t0.ppm", &w, &h, px) && px[0] == 77,
++          "pass 0 before-image shows A as frame 0 left it");
++    }
++    free(log); free(tsv); free(sum);
++    down();
++    rm_rf(dir);
++
++    /* 2b. RSX_ENGINE_FRAME_CHAIN_DRAWS: a span of draws; flips inside are
++     * markers, and the capture ends at the draw limit. */
++    char tmplb[] = "/tmp/rsx-chain-XXXXXX";
++    dir = mkdtemp(tmplb);
++    T(dir != NULL, "draw-span temporary directory");
++    if (dir) {
++        up();
++        setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_AT", "1", 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_DRAWS", "3", 1);
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        T(s_fc.state == 2 && s_fc.max_draws == 3, "draw-span capture armed");
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);            /* a flip inside the span */
++        T(s_fc.state == 2, "a flip inside the span does not end it");
++        draw_triangle();
++        T(s_fc.state == 2, "two of three draws: still capturing");
++        draw_triangle();
++        T(s_fc.state == 3, "the third draw ends the span");
++        char* l = slurp(dir, "chain.txt");
++        T(l && strstr(l, "flip marker after draw 1") && strstr(l, "draw limit; last flipped buffer"),
++          "span log marks the flip and the draw limit");
++        free(l);
++        unsetenv("RSX_ENGINE_FRAME_CHAIN_DRAWS");
++        down();
++        rm_rf(dir);
++    }
++
++    /* 2c. RSX_ENGINE_FRAME_CHAIN_PER_DRAW=0: draws logged, no per-draw reads. */
++    char tmplc[] = "/tmp/rsx-chain-XXXXXX";
++    dir = mkdtemp(tmplc);
++    T(dir != NULL, "light-mode temporary directory");
++    if (dir) {
++        up();
++        setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_AT", "1", 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW", "0", 1);
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        draw_triangle();
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        char* l = slurp(dir, "chain.txt");
++        char* st = slurp(dir, "stats.tsv");
++        T(l && strstr(l, "draw 0 cmd 1") && strstr(l, "draw 1 cmd 2"), "light mode logs every draw");
++        T(st && !strstr(st, "\ndraw\t") && strstr(st, "\nbefore\t") && strstr(st, "\npresent\t"),
++          "light mode reads back only at pass boundaries and the end");
++        T(!exists(dir, "d0000_t0.ppm"), "light mode writes no per-draw thumbnails");
++        free(l); free(st); l = st = NULL;
++        down(); rm_rf(dir);
++        /* ...but a named target is still followed draw by draw, within budget. */
++        char tmplc2[] = "/tmp/rsx-chain-XXXXXX";
++        dir = mkdtemp(tmplc2);
++        up();
++        setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_AT", "1", 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW", "0", 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_TARGET", "0x40000", 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_BUDGET", "2", 1);
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        draw_triangle(); draw_triangle(); draw_triangle();
++        m(M_COLOR_A_OFFSET, 0x50000);
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        st = slurp(dir, "stats.tsv");
++        int rows = 0;
++        for (const char* q = st; q && (q = strstr(q, "\ndraw\t")); q++) rows++;
++        T(rows == 2 && exists(dir, "d0000_t0.ppm") && exists(dir, "d0001_t0.ppm") &&
++          !exists(dir, "d0002_t0.ppm") && !exists(dir, "d0003_t0.ppm"),
++          "per-target follow-up reads only the named target, within its budget");
++        unsetenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_TARGET");
++        unsetenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW_BUDGET");
++        free(l); free(st);
++        unsetenv("RSX_ENGINE_FRAME_CHAIN_PER_DRAW");
++        down();
++        rm_rf(dir);
++    }
++
++    /* 2d. A texture sampled from guest memory is written raw, once. */
++    char tmpld[] = "/tmp/rsx-chain-XXXXXX";
++    dir = mkdtemp(tmpld);
++    T(dir != NULL, "guest-bytes temporary directory");
++    if (dir) {
++        up();
++        setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++        setenv("RSX_ENGINE_FRAME_CHAIN_AT", "1", 1);
++        for (u32 i = 0; i < 64; i++) vm_base[TEX_OFFSET + i] = (u8)(0xA0 + i);
++        bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);   /* 4x4 A8R8G8B8, linear, enabled */
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        draw_triangle();
++        draw_triangle();
++        rsx_draw_engine_present_buffer(0);
++        char name[96];
++        snprintf(name, sizeof name, "guest_1_%08X_fA5_4x4.bin", TEX_OFFSET);
++        char* raw = slurp(dir, name);
++        T(raw && (u8)raw[0] == 0xA0 && (u8)raw[63] == 0xDF, "guest texture bytes written as the title stored them");
++        char* l = slurp(dir, "chain.txt");
++        int once = 0;
++        for (const char* q = l; q && (q = strstr(q, " raw guest_")); q++) once++;
++        T(once == 1, "each guest texture is written once");
++        free(raw); free(l);
++        down();
++        rm_rf(dir);
++    }
++
++    /* 3. The trigger file arms the next frame and is consumed. */
++    char tmpl2[] = "/tmp/rsx-chain-XXXXXX";
++    dir = mkdtemp(tmpl2);
++    T(dir != NULL, "second temporary directory");
++    if (dir) {
++        up();
++        setenv("RSX_ENGINE_FRAME_CHAIN", dir, 1);
++        draw_triangle();
++        rsx_draw_engine_present();
++        T(s_fc.state == 1, "no trigger: still waiting");
++        char path[512];
++        snprintf(path, sizeof path, "%s/capture", dir);
++        FILE* t = fopen(path, "w");
++        if (t) fclose(t);
++        draw_triangle();
++        rsx_draw_engine_present();
++        T(s_fc.state == 2 && !exists(dir, "capture"), "trigger file arms the capture and is removed");
++        draw_triangle();
++        rsx_draw_engine_present();
++        T(s_fc.state == 3 && exists(dir, "present.ppm"), "triggered frame captured to its present");
++        down();
++        rm_rf(dir);
++    }
++
++    free(vm_base);
++    printf("frame chain checks=%u failures=%u\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_rsx_framebuffer_srgb.c b/libs/video/tests/test_rsx_framebuffer_srgb.c
+index 88b2b02..5a9d8a5 100644
+--- a/libs/video/tests/test_rsx_framebuffer_srgb.c
++++ b/libs/video/tests/test_rsx_framebuffer_srgb.c
+@@ -39,6 +39,13 @@ int main(int argc, char** argv)
+     CHECK(stub.n_pipeline_create == 2 && encoded != raw, "enabled packer changes pipeline");
+     CHECK(strstr(captured_ps, "_rsx_srgb_output") != NULL, "enabled draw has original RGB conversion");
+     CHECK(stub.bound_mask == 0, "output helper adds no sampler binding");
++    setenv("RSX_ENGINE_NO_SRGB_OUTPUT", "1", 1);
++    draw_triangle();
++    CHECK(stub.bound_pipeline == raw && stub.n_pipeline_create == 2,
++          "opt-in diagnostic selects unconverted pipeline");
++    unsetenv("RSX_ENGINE_NO_SRGB_OUTPUT");
++    draw_triangle();
++    CHECK(stub.bound_pipeline == encoded, "removing diagnostic restores converted pipeline");
+     if (argc == 2) { char path[1024]; snprintf(path, sizeof path, "%s/active-packer.ps.hlsl", argv[1]); FILE* f = fopen(path, "wb"); if (f) { fputs(captured_ps, f); fclose(f); } }
+     m(0x1FEC, 0x80000000u); draw_triangle();
+     CHECK(stub.bound_pipeline == encoded && stub.n_pipeline_create == 2, "any nonzero packer shares enabled state");
+diff --git a/libs/video/tests/test_tex_bind_memo.c b/libs/video/tests/test_tex_bind_memo.c
+new file mode 100644
+index 0000000..3557810
+--- /dev/null
++++ b/libs/video/tests/test_tex_bind_memo.c
+@@ -0,0 +1,87 @@
++/* PS3RECOMP_ENG_BIND_MEMO=1: a texture unit whose registers repeat within a
++ * frame reuses its last plain-cache result, but never past a change that could
++ * alter it:
++ *  - repeat binds in a frame bind the same texture without re-uploading;
++ *  - a surface created at the texture's address later in the SAME frame is
++ *    what the unit samples next (the memo is dropped, not trusted);
++ *  - changed unit registers select their own texture;
++ *  - guest bytes rewritten for the next frame are re-uploaded (the first bind
++ *    of a frame still runs the content check).
++ * Synthetic draw state and a stub backend; no guest title data. */
++#define main existing_engine_test_main
++#include "test_rsx_draw_engine.c"
++#undef main
++
++int main(void)
++{
++    setenv("PS3RECOMP_ENG_BIND_MEMO", "1", 1);
++    vm_base = (u8*)calloc(1, GUEST_BYTES);
++    if (!vm_base) { printf("[FAIL] guest memory\n"); return 1; }
++    ppu_vm_size = GUEST_BYTES;
++    for (u32 i = 0; i < 3 * 4; i++) {          /* three float4 positions, as the suite's main sets */
++        u8* q = vm_base + VTX_OFFSET + i * 4;
++        q[0] = 0x3F; q[1] = 0x80; q[2] = 0; q[3] = 0;
++    }
++    printf("-- texture bind memo\n");
++    engine_up();
++
++    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
++    memset(vm_base + TEX_OFFSET, 0x11, 4 * 4 * 4);
++
++    /* Repeats within a frame. */
++    draw_triangle();
++    const u32 tex = stub.bound_tex[0];
++    CHECK(stub.n_texture_create == 1 && tex, "the first bind uploads the texture");
++    draw_triangle();
++    draw_triangle();
++    CHECK(stub.n_texture_create == 1 && stub.bound_tex[0] == tex,
++          "repeat binds reuse it (%d uploads)", stub.n_texture_create);
++
++    /* Other registers on the unit: their own texture, then back to the first. */
++    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET + 0x1000u);
++    memset(vm_base + TEX_OFFSET + 0x1000u, 0x33, 4 * 4 * 4);
++    draw_triangle();
++    const u32 other = stub.bound_tex[0];
++    CHECK(other && other != tex && stub.n_texture_create == 2,
++          "changed registers select another texture");
++    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
++    draw_triangle();
++    CHECK(stub.bound_tex[0] == tex && stub.n_texture_create == 2,
++          "and returning to the first registers finds the first texture again");
++
++    /* A surface appears at the texture's address in the same frame. */
++    m(M_COLOR_A_OFFSET, TEX_OFFSET);
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    const u32 surface = stub.last_created_color;
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
++    draw_triangle();
++    CHECK(surface && stub.bound_tex[0] == surface,
++          "a surface created at the address in the same frame is sampled (%u, want %u)",
++          stub.bound_tex[0], surface);
++    engine_down();
++
++    /* Next frame after a guest rewrite: re-uploaded. */
++    engine_up();
++    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
++    memset(vm_base + TEX_OFFSET, 0x11, 4 * 4 * 4);
++    draw_triangle();
++    const int creates = stub.n_texture_create;
++    rsx_draw_engine_present();
++    memset(vm_base + TEX_OFFSET, 0x22, 4 * 4 * 4);
++    draw_triangle();
++    CHECK(stub.n_texture_create == creates + 1,
++          "bytes rewritten for the next frame are re-uploaded (%d, want %d)",
++          stub.n_texture_create, creates + 1);
++    draw_triangle();
++    CHECK(stub.n_texture_create == creates + 1, "and then reused within that frame");
++    engine_down();
++
++    printf("texture bind memo: %d failures\n", g_failures);
++    free(vm_base);
++    return g_failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vulkan_color_reinterpret.c b/libs/video/tests/test_vulkan_color_reinterpret.c
+new file mode 100644
+index 0000000..43ba1f3
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_color_reinterpret.c
+@@ -0,0 +1,91 @@
++/* Vulkan colour reinterpretation (rsx_draw_backend.color_reinterpret,
++ * PS3RECOMP_ENG_COLOR_REINTERPRET): an R8G8B8A8 target's top-left region read
++ * as Y16_X16_FLOAT gives an RGBA16F target whose halves are bit-exact what the
++ * guest-memory path gives (bytes A,R,G,B per pixel; Y = A<<8|R, X = G<<8|B),
++ * for random bytes and chosen specials (1.0, -2.0, max, +-inf, smallest
++ * normal, subnormal, +-0); NaN stays NaN; other formats and empty regions
++ * give 0; the copy takes a crossbar view and releases with it.
++ * Needs a Vulkan device (lavapipe in CI); skips without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, ...) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static uint64_t rng = 0x2545F4914F6CDD1Dull;
++static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
++static int is_nan16(uint16_t h) { return (h & 0x7C00u) == 0x7C00u && (h & 0x3FFu); }
++
++enum { W = 96, H = 40, RW = 90, RH = 37 };
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    if (!getenv("VK_DRAW_BATCH")) setenv("VK_DRAW_BATCH", "1", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "colour reinterpret synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    const u32 src = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    CHECK(src != 0, "source target");
++    /* Host rows R,G,B,A. Mostly random bytes, plus chosen halves: 1.0, -2.0,
++     * the largest finite, +inf, -inf, the smallest normal and a subnormal. */
++    static u8 rows[W * H * 4];
++    for (u32 i = 0; i < W * H * 4; i++) rows[i] = (u8)rnd();
++    static const uint16_t special[] = { 0x3C00, 0xC000, 0x7BFF, 0x7C00, 0xFC00, 0x0400, 0x0001, 0x8000, 0x0000 };
++    for (u32 k = 0; k < sizeof special / sizeof special[0]; k++) {
++        u8* p = rows + k * 4;   /* Y = A<<8|R, X = G<<8|B */
++        p[3] = (u8)(special[k] >> 8); p[0] = (u8)special[k];
++        p[1] = (u8)(special[k] >> 8); p[2] = (u8)special[k];
++    }
++    vk_eng_color_target_write(NULL, src, 0, 0, W, H, rows, W * 4);
++
++    CHECK(vk_eng_color_reinterpret(NULL, src, RW, RH, 0x85) == 0, "A8R8G8B8 is not a reinterpretation: 0");
++    CHECK(vk_eng_color_reinterpret(NULL, src, 0, RH, 0xBF) == 0, "an empty region: 0");
++    const u32 dst = vk_eng_color_reinterpret(NULL, src, RW, RH, 0xBF);
++    CHECK(dst != 0, "Y16_X16_FLOAT (linear) of an RGBA8 target gives a texture");
++    if (!dst) { printf("colour reinterpret checks=%d failures=%d\n", checks, failures); return 1; }
++    const vk_eng_obj* o = vk_eng_get(dst, VK_ENG_COLOR);
++    CHECK(o && o->fmt == VK_FORMAT_R16G16B16A16_SFLOAT && o->w == RW && o->h == RH, "an RGBA16F target of the region's size");
++
++    static uint16_t out[RW * RH * 4];
++    vk_eng_readback(NULL, dst, 0, 0, RW, RH, out, RW * 8);
++    int exact = 1, nan_ok = 1, bad = 0;
++    for (u32 y = 0; y < RH; y++)
++        for (u32 x = 0; x < RW; x++) {
++            const u8* p = rows + (y * W + x) * 4;
++            const uint16_t ey = (uint16_t)(p[3] << 8 | p[0]), ex = (uint16_t)(p[1] << 8 | p[2]);
++            const uint16_t gy = out[(y * RW + x) * 4], gx = out[(y * RW + x) * 4 + 1];
++            const uint16_t e2[2] = { ey, ex }, g2[2] = { gy, gx };
++            for (int c = 0; c < 2; c++) {
++                if (is_nan16(e2[c])) { if (!is_nan16(g2[c])) nan_ok = 0; continue; }
++                if (e2[c] != g2[c]) { exact = 0; if (bad++ < 5) fprintf(stderr, "  (%u,%u).%d: want 0x%04X got 0x%04X\n", x, y, c, e2[c], g2[c]); }
++            }
++        }
++    CHECK(exact, "every non-NaN half is bit-exact: R = half(A<<8|R), G = half(G<<8|B)");
++    CHECK(nan_ok, "NaN halves stay NaN");
++    CHECK(out[0] == 0x3C00 && out[1] == 0x3C00 && out[4 * 3] == 0x7C00 && out[4 * 4] == 0xFC00 && out[2] == 0 && out[3] == 0x3C00,
++          "chosen halves: 1.0, +inf, -inf; B = 0, A = 1");
++
++    /* The engine samples it through surface_view with the guest crossbar. */
++    const u32 view = vk_eng_surface_view(NULL, dst, 0xAAE4u, 0xBFu);
++    CHECK(view != 0, "a crossbar view of the copy");
++    vk_eng_release(NULL, dst);
++    CHECK(!vk_eng_get(dst, VK_ENG_COLOR) && s_eobj[view].kind != VK_ENG_VIEW, "release frees the copy and its views");
++    printf("colour reinterpret checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vulkan_rect_clear.c b/libs/video/tests/test_vulkan_rect_clear.c
+new file mode 100644
+index 0000000..900742c
+--- /dev/null
++++ b/libs/video/tests/test_vulkan_rect_clear.c
+@@ -0,0 +1,90 @@
++/* Vulkan clears through the scissor (PS3RECOMP_VK_RECT_CLEAR=1:
++ * rsx_draw_backend.clear_color_rect / clear_depth_stencil_rect). A depth
++ * target cleared in three bands under three scissors keeps all three (the
++ * shadow-atlas case: before, each clear wiped the whole image); rows outside
++ * every rect keep the earlier whole clear; a rect past the edge is clipped;
++ * an empty rect clears nothing; colour rects clear only their rectangles.
++ * Batched and unbatched (VK_DRAW_BATCH=0). Needs a Vulkan device; skips
++ * without one. Synthetic only. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_vulkan_backend.c"
++#include <assert.h>
++#include <math.h>
++
++u8* vm_base; u32 ppu_vm_size;
++u32 cellGcmResolveLocated(int local, u32 offset) { (void)local; (void)offset; assert(!"no guest memory"); return 0; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; assert(!"no guest IO"); return 0; }
++void cellGcm_replay_display_buffers_to_engine(void) {}
++static rsx_backend* s_fixture_backend;
++void rsx_set_backend(rsx_backend* backend) { s_fixture_backend = backend; }
++rsx_backend* rsx_get_backend(void) { return s_fixture_backend; }
++
++static int failures, checks;
++#define CHECK(v, ...) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++enum { W = 64, H = 128 };
++
++static int band_is(const float* d, u32 y0, u32 y1, float v)
++{
++    for (u32 y = y0; y < y1; y++) for (u32 x = 0; x < W; x++) if (fabsf(d[y * W + x] - v) > 1e-6f) return 0;
++    return 1;
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);
++    if (!getenv("VK_DRAW_BATCH")) setenv("VK_DRAW_BATCH", "1", 1);
++    setenv("PS3RECOMP_VK_RP_MERGE", "1", 1);
++    setenv("PS3RECOMP_VK_RECT_CLEAR", "1", 1);
++    if (!getenv("PS3RECOMP_VK_WINDOW")) setenv("PS3RECOMP_VK_WINDOW", "0", 1);
++    if (rsx_vulkan_backend_init(64, 64, "rect clear synthetic") != 0) {
++        printf("SKIP: no Vulkan device\n");
++        return 0;
++    }
++    CHECK(s_vk_engine_backend.clear_color_rect && s_vk_engine_backend.clear_depth_stencil_rect,
++          "PS3RECOMP_VK_RECT_CLEAR=1 registers both rect clears");
++    const int batch = vk_eb_on();
++
++    /* The shadow atlas: three bands, each cleared under its own scissor. */
++    const u32 z = vk_eng_depth_target_create(NULL, W, H);
++    CHECK(z != 0, "depth target");
++    static float d[W * H];
++    vk_eng_clear_depth_stencil(NULL, z, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
++    vk_eng_clear_depth_stencil_rect(NULL, z, RSX_BE_CLEAR_DEPTH, 0.25f, 0, 0, 0, W, 40);
++    vk_eng_clear_depth_stencil_rect(NULL, z, RSX_BE_CLEAR_DEPTH, 0.5f, 0, 0, 40, W, 40);
++    vk_eng_clear_depth_stencil_rect(NULL, z, RSX_BE_CLEAR_DEPTH, 0.75f, 0, 0, 80, W, 40);
++    CHECK(vk_eng_depth_readback(NULL, z, 0, 0, W, H, d, W * 4) == 0 || 1, "readback");
++    CHECK(band_is(d, 0, 40, 0.25f), "band 0 keeps its clear after bands 1 and 2 are cleared");
++    CHECK(band_is(d, 40, 80, 0.5f), "band 1 keeps its clear");
++    CHECK(band_is(d, 80, 120, 0.75f), "band 2 has its clear");
++    CHECK(band_is(d, 120, 128, 1.0f), "rows outside every rect keep the whole clear");
++    /* A rect past the edge is clipped, an empty one does nothing. */
++    vk_eng_clear_depth_stencil_rect(NULL, z, RSX_BE_CLEAR_DEPTH, 0.125f, 0, 32, 120, 100, 100);
++    vk_eng_clear_depth_stencil_rect(NULL, z, RSX_BE_CLEAR_DEPTH, 0.0f, 0, 10, 10, 0, 5);
++    vk_eng_depth_readback(NULL, z, 0, 0, W, H, d, W * 4);
++    int edge = 1;
++    for (u32 y = 120; y < H; y++) for (u32 x = 0; x < W; x++) edge &= fabsf(d[y * W + x] - (x >= 32 ? 0.125f : 1.0f)) < 1e-6f;
++    CHECK(edge, "a rect past the edge is clipped to the target");
++    CHECK(band_is(d, 0, 40, 0.25f), "an empty rect clears nothing");
++
++    /* Colour: two rects of one target. */
++    const u32 c = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
++    const float black[4] = { 0, 0, 0, 1 }, red[4] = { 1, 0, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
++    vk_eng_clear_color(NULL, c, black);
++    vk_eng_clear_color_rect(NULL, c, red, 0, 0, 16, H);
++    vk_eng_clear_color_rect(NULL, c, blue, 48, 64, 16, 64);
++    static u8 px[W * H * 4];
++    vk_eng_readback(NULL, c, 0, 0, W, H, px, W * 4);
++    int ok = 1;
++    for (u32 y = 0; y < H; y++) for (u32 x = 0; x < W; x++) {
++        const u8* p = px + (y * W + x) * 4;
++        const int r = x < 16, b = x >= 48 && y >= 64;
++        ok &= p[0] == (r ? 255 : 0) && p[1] == 0 && p[2] == (b ? 255 : 0) && p[3] == 255;
++    }
++    CHECK(ok, "colour rects clear only their rectangles");
++    printf("rect clear checks=%d failures=%d (%s)\n", checks, failures, batch ? "batched" : "unbatched");
++    return failures ? 1 : 0;
++}

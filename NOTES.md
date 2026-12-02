@@ -1660,3 +1660,128 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   the cache off and on, 53 + 21 + 6 + 47 checks, GCM flip and handler-thread tests, GPU arena 8 batched and unbatched,
   async flush 5). Not exported: the older frame-chain capture, TEX_STATS, bind memo, font trace and the new
   `RSX_ENGINE_TEX_CHANGED` diagnostic (untested).
+
+### 2026-12-01 night, stage D1 step 1: which texture the CPU decodes every frame
+- Diagnostic `RSX_ENGINE_TEX_CHANGED=1` (toolkit `rsx_draw_engine.c`, uncommitted; engine suite passes on and off):
+  every 300 frames the textures re-uploaded because their bytes changed, with format, size and whether a colour/depth
+  target lies there (`runs/race-chain-texchg2-g8dWmhff`, `runs/race-chain-texchg3-BbfpzfB0`, unpaced, Mudslide / Cascade
+  Falls).
+- Observation: ~1 change a frame, essentially all one texture: `0x01650000` (scene MRT target B, an RGBA8 colour target,
+  2560x720) read as format 0xBF = Y16_X16_FLOAT, linear, at sizes 2308x649 .. 2558x719 (a top-left region at the
+  target's pitch). The engine cannot sample the host image as that format, so each time it stored the 7 MB target into
+  guest memory (`eng_surface_to_guest`: a GPU wait and a readback) and decoded it on the CPU. Everything else hits the
+  cache (4400-11900 binds a frame).
+- Fix (opt-in `PS3RECOMP_ENG_COLOR_REINTERPRET=1`): new backend call `color_reinterpret` (Vulkan: one full-region draw;
+  guest bytes are A,R,G,B, so resource 0 = half(A<<8|R), resource 1 = half(G<<8|B), into RGBA16F because R16G16F is not
+  a colour-target format), cached per surface version, bound through `surface_view` with the guest crossbar; any other
+  case keeps the guest path. GPU test `test_vulkan_color_reinterpret` 10 checks batched and unbatched: bit-exact for
+  random bytes and specials (1.0, -2.0, max, +-inf, smallest normal, subnormal, +-0), NaN stays NaN. Other GPU tests and
+  the engine suite (on and off) pass.
+- Observation (`runs/levels-20261201-2114-oCUn`, unpaced, cache + 0029–0031 + reinterpret): racing 35.9 / 35.6 / 31.6 /
+  28.7 fps vs 34.0–34.2 / 34.0–34.1 / 32.4–32.5 / 28.2–29.3 without it: Kanaloa Bay and Sugar Rush +1.7, the dip tracks
+  unchanged; mean +0.5 (below the 2 fps rule; keep opt-in). The 0xBF texture is gone from the changed list; pictures
+  correct, 0 errors.
+- Observation (perf, Cascade Falls, same run): the RSX thread is saturated (50.5K samples; `decode_texel` gone; top:
+  `[unknown]` 11.8K, `rsx_vcache_hash` 4.1K, FIFO walk 3.8K, `sink_end` 3.4K, remap 3.1K) **and so are six SPU threads**
+  (~49K each), each spending ~22 % in `pthread_rwlock_rdlock/unlock` (~11K) next to the game's job code and `mfc_for`.
+  `mfc_for` takes the MFC registry read lock on every channel access; the toolkit already has the opt-in thread-local
+  lookup cache `SPU_MFC_LOOKUP_CACHE=1` (tools/test_spu_mfc_lookup_cache.py: 100683 passed; 0 read locks for 100000
+  established lookups). Next: measure it.
+- **Observation (`runs/levels-20261201-2126-Pa00`, unpaced, + `SPU_MFC_LOOKUP_CACHE=1`): racing 41.8 / 41.4 / 38.0 / 37.5
+  fps (min 38.2 / 39.1 / 36.4 / 34.8)**, vs 35.9 / 35.6 / 31.6 / 28.7 without it: +6 to +9 fps, all four tracks above 30
+  even at their minimum. The SPU threads' profile no longer shows the rwlock (Cascade Falls: job code on top). Pictures
+  correct, 0 errors. The registry read lock in `mfc_for` on every SPU channel access was the dip tracks' limiter. Next:
+  the paced check (real-time race clock at 30 fps on all four).
+- **Paced check (`runs/levels-20261201-2137-qh6Y`, defaults + `MENU_SCALE=130` + all opt-ins incl. `SPU_MFC_LOOKUP_CACHE=1`):**
+  racing 29.9 / 30.0 / 28.9 / 29.9 fps; vblanks 60/s = handler calls, flips 30.0/s, no acquire gave up, 0 errors, pictures
+  and tracks correct. Race timer / exact wall: 19.00/19.07 (0.996), 20.00/20.02 (0.999), 19.90/20.81 (0.956),
+  19.00/19.10 (0.995). Mudslide's lower mean is one 2-second hitch (21.9 / 21.4 fps at race seconds 24–25), otherwise
+  29.5–30.0: a one-off stall (unknown; a pipeline compile is a candidate), not sustained load.
+- **D1 verdict:** the dips were the SPU threads' MFC registry read lock. With `SPU_MFC_LOOKUP_CACHE=1` every benchmark
+  track holds 30 fps paced at real time, with headroom unpaced (37.5–41.8). Proposed default (the user decides after an
+  on-screen check): `SPU_MFC_LOOKUP_CACHE=1`, together with the earlier opt-ins 0029–0032 and the colour reinterpret.
+  Open: the one-off Mudslide hitch.
+
+### 2026-12-01 night, stage D2 iteration 1: missing shadows near the camera
+- RPCS3 (`runs/rpcs3-ref/race3.png`, `race5.png`) shows dark palm shadows on the sand and a shadow under the vehicle; the
+  port shows neither.
+- Frame chain `runs/race-chain-shadow0-OKcRhHpP` (Kanaloa Bay, paced, all opt-ins): pass 0 renders the shadow atlas, a
+  Z24S8 depth target at `0x0A820000`, 1024x2048, as three cascades: clear + 221 draws under scissor 0,0 1024x704, clear +
+  424 draws under 0,704 1024x672, clear + 409 draws under 0,1376 1024x672. The scene samples it as t13 (fmt 0xB0).
+- Observation: in the snapshot the scene samples, cascades 0 and 1 are empty (all depth 1.0) and cascade 2 has casters
+  (6 % of texels). Cause: the Vulkan backend has no `clear_color_rect` / `clear_depth_stencil_rect`, so the engine's
+  scissored clears became whole-image clears (`vkCmdClear*Image`); each cascade's clear wiped the cascades before it.
+- Fix (opt-in `PS3RECOMP_VK_RECT_CLEAR=1`): both rect clears via `vkCmdClearAttachments` inside a render pass whose
+  render area is the rectangle (the draws' colour pass with the scratch depth; a new depth-only pass), scaled like a
+  viewport and clipped. GPU test `test_vulkan_rect_clear` 10 checks batched and unbatched (three bands keep their
+  clears, outside rows keep the whole clear, clipping, empty rect, colour rects). Other GPU tests pass, also with it on.
+- Observation (`runs/race-chain-shadow1-T8krSjbA`, + `PS3RECOMP_VK_RECT_CLEAR=1`): casters in the three cascades 54 % /
+  25 % / 6 % of texels (was 0 / 0 / 6 %); the near cascades now hold the palms, towers and bridge. The pre-race fly-by
+  frame shows tower and palm shadows on the beach. 0 errors. Next: racing frames and fps (paced four tracks).
+- **Paced four tracks with `PS3RECOMP_VK_RECT_CLEAR=1`** (`runs/levels-20261201-2159-qhlO`, + all opt-ins): racing 29.9 /
+  30.0 / 29.9 / 29.7 fps, 0 errors, race timer 20.00/20.05, 20.00/20.02, 19.00/19.04, 19.93/20.23 (real time). Racing
+  frames now show the bike's shadow and palm shadows on Kanaloa Bay's sand, and dappled tree shadows on Mudslide's
+  grass (before/after against `runs/levels-20261201-2137-qh6Y`), as in the RPCS3 reference. **Shadows (D2 b) fixed;**
+  proposed default after the user's on-screen check.
+- **D2 (a) glow, verdict: deferred.** Pass 10 (`fp AE397AC498368494`) averages four samples of target B, squares the
+  average and multiplies by 16·(1 − mask); the scene (`pipe 52`) writes target B = h0 · c20.x, linear (patch 0023's mask
+  1). The x² decode suggests the console encodes target B with a gamma, but encoding it (mask F) dropped exposure to
+  0.646 against RPCS3's ~2.49-equivalent brightness (`runs/race-chain-srgbmask-FvRZcqYf`). Changing it for bloom would
+  break the confirmed exposure, and whether RPCS3 shows bloom here is unknown. Needs a matched RPCS3 frame with a bright
+  sky or sun before any change.
+
+### 2026-12-01 night, stage D4: all 16 tracks, paced, with every opt-in (incl. rect clear)
+- `runs/levels-20261201-2214-kuUu` (`MENU_SCALE=130`, defaults + `PS3RECOMP_VK_RECT_CLEAR=1 PS3RECOMP_VK_ASYNC_FLUSH=1
+  PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_CACHE=1 PS3RECOMP_ENG_COLOR_REINTERPRET=1
+  SPU_MFC_LOOKUP_CACHE=1`): all 16 runs race at 29.5–30.0 fps mean (min 25.6 on Mudslide, otherwise ≥ 28.5), 0 errors,
+  exact windows 19.0–20.4 s; one acquire gave up after 100 ms (Mudslide). Every race frame looks right (agent check of
+  all 16 rows): shadows on Mudslide's grass and track 5's planks, the volcanic tracks grey as before (their art; still
+  not compared with RPCS3).
+
+### 2026-12-01 night, stage D3: long session
+- `runs/race-chain-longrun-RplX6CmX` (Mudslide, paced, all opt-ins incl. rect clear; the bot boosts and stays in lap 1):
+  11.5 minutes of racing at 29.95–30.08 fps every 30 s, no crash, no hang, 0 errors, one acquire gave up after 100 ms.
+  Race timer 11:25 at the end of 11.5 min of racing (real time).
+- RSS (every 30 s): 125 MB at boot, 490 MB in menus, 669–705 MB as the race starts, then +4.4 MB/min to 749 MB
+  (763 MB as perf flushed). The vertex cache holds 160–180 MB live in a 256 MB arena whose segments rotate, so its
+  pages are touched for the first time over minutes. Hypothesis: the growth is the arena filling (bounded at 256 MB);
+  being checked with the same run without the cache.
+- Without the vertex cache (`runs/race-chain-longrun-nocache-5j8IBVia`): RSS 696 → 733 MB over 8.5 min of racing,
+  +4.3 MB/min, the same as with it. So the growth is **not** the cache: something else grows ~260 MB/hour while racing
+  (30.0 fps, 0 errors). The run's end-of-window frame came 209 s after the start (the capture script's perf control
+  stalled, and the sampler skipped 3.5 min); the game's own FPS log stayed at 30 throughout. Next: which mapping grows
+  (`/proc/<pid>/smaps` diff over 4 minutes).
+- smaps diff over 4 minutes of racing (`runs/race-chain-leak-RsoXKz3N`, no vertex cache): +15.8 MB = main heap
+  +6.7 MB and ~30 glibc per-thread malloc arenas +9.5 MB (a few hundred KB each). Small allocations on many threads,
+  not one buffer. Next: allocation stacks with gperftools' heap profiler (installed: `libtcmalloc_and_profiler.so`
+  via LD_PRELOAD; no pprof, so symbolized with addr2line).
+- **Cause found (heap profile).** gperftools' heap profiler (`LD_PRELOAD=/usr/lib/libtcmalloc_and_profiler.so`,
+  dumps every 3 min, `runs/race-chain-heapprof-aU7dWJ3k`; stacks symbolized with addr2line): +25 MB in use over 6 min,
+  almost all from `spu_ch_wake`, reached from `spu_coh_notify_write` (PPU `stwcx` stores and SPU channel writes). Its
+  `AcquireSRWLockExclusive`/`WakeAllConditionVariable` on `ctx->ch_wait_lock`/`ch_wait_cv` lazily `calloc` a pthread
+  rwlock and condvar (win32_compat.h `ps3_lazy_obj`). Lifted SPU jobs run on stack-local contexts (`spu_lifted_job.h`)
+  and policy contexts are memset for reuse, so every woken context lifetime leaked both (~176 bytes).
+- Fix (opt-in `PS3RECOMP_SPU_CTX_FREE=1`; toolkit, uncommitted): `ps3_srw_free` / `ps3_cv_free` in win32_compat.h and
+  `spu_ch_free_sync(ctx)` in spu_channels.c, called after `spu_coh_unregister` / `spu_mfc_release` wherever a context
+  ends or is reset (two lifted-job paths, spurs_job.c, three spurs_policy.c sites). Test
+  `runtime/platform/tests/test_win32_sync_free.c` 8 checks: 100000 freed lifetimes keep the heap flat, unfreed leak
+  17.6 MB; fresh objects after a free work. SPU channel semantics (18) and MFC lookup cache (100683) pass with it on.
+- **Verified** (`runs/race-chain-longrun-free-ceqFWmu8`, `PS3RECOMP_SPU_CTX_FREE=1`, no vertex cache): RSS 698 → 705 MB
+  over 9 min of racing (was +37 MB over the same span), racing 29.2–30.0 fps, 0 errors, no acquire gave up. The leak is
+  fixed; proposed default after the user's on-screen check.
+
+### Morning summary, night of 2026-12-01 (stage D, autonomous, nothing committed)
+- **Dips (D1) gone:** `SPU_MFC_LOOKUP_CACHE=1` (existing toolkit opt-in; the SPU threads spent ~22 % on the MFC registry
+  read lock): unpaced 37.5–41.8 fps on the four benchmark tracks, paced 30 fps at real time.
+  `PS3RECOMP_ENG_COLOR_REINTERPRET=1` (new): the scene target read as Y16_X16_FLOAT converted on the GPU instead of
+  stored to guest memory and decoded on the CPU (+1.7 fps on light tracks).
+- **Shadows (D2) fixed:** `PS3RECOMP_VK_RECT_CLEAR=1` (new): scissored clears no longer wipe the whole target, so the
+  near shadow cascades survive; bike, palm and tree shadows visible. Glow deferred (needs RPCS3 evidence; would undo the
+  confirmed exposure). Reflections and LOD not started (need matched RPCS3 frames).
+- **All 16 tracks (D4):** 29.5–30.0 fps paced with every opt-in, 0 errors, pictures right.
+- **Long session (D3):** 11.5 min at 30 fps, no crash or hang. A ~4 MB/min leak found (lazily allocated SPU channel-wait
+  lock and condvar per job context) and fixed: `PS3RECOMP_SPU_CTX_FREE=1` (new).
+- **Proposed new defaults after the user's on-screen check** (all tested here): `SPU_MFC_LOOKUP_CACHE=1`,
+  `PS3RECOMP_VK_RECT_CLEAR=1`, `PS3RECOMP_SPU_CTX_FREE=1`, `PS3RECOMP_ENG_COLOR_REINTERPRET=1`, and the earlier
+  `PS3RECOMP_VK_ASYNC_FLUSH=1 PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_CACHE=1`.
+- Open: a rare 2 s hitch on Mudslide (once ~22 fps; once one 100 ms acquire timeout); glow, reflections, LOD vs RPCS3.

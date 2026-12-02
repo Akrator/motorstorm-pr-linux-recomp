@@ -1,0 +1,207 @@
+diff --git a/runtime/platform/tests/test_win32_sync_free.c b/runtime/platform/tests/test_win32_sync_free.c
+new file mode 100644
+index 0000000..b67176d
+--- /dev/null
++++ b/runtime/platform/tests/test_win32_sync_free.c
+@@ -0,0 +1,59 @@
++/* ps3_srw_free / ps3_cv_free (win32_compat.h): an SRWLOCK or CONDITION_VARIABLE
++ * slot gets its pthread object lazily on first use; freeing resets the slot to
++ * NULL, a later use makes a fresh object that works, and 100000 lifetimes of
++ * a reused slot (the stack-local SPU job context case) no longer grow the heap.
++ * Freeing an untouched (NULL) slot does nothing.
++ * Build: cc -std=gnu17 -I runtime/platform runtime/platform/tests/test_win32_sync_free.c -lpthread */
++#include "../win32_compat.h"
++#include <malloc.h>
++#include <stdio.h>
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++static size_t heap_in_use(void) { struct mallinfo2 m = mallinfo2(); return m.uordblks; }
++
++typedef struct { void* cv; void* lock; } ctx_like;   /* spu_context's two slots */
++
++static void one_lifetime(ctx_like* c, int free_it)
++{
++    memset(c, 0, sizeof *c);                       /* spu_context_init */
++    AcquireSRWLockExclusive((SRWLOCK*)&c->lock);   /* spu_ch_wake */
++    ReleaseSRWLockExclusive((SRWLOCK*)&c->lock);
++    WakeAllConditionVariable((CONDITION_VARIABLE*)&c->cv);
++    if (free_it) { ps3_cv_free((CONDITION_VARIABLE*)&c->cv); ps3_srw_free((SRWLOCK*)&c->lock); }
++}
++
++int main(void)
++{
++    SRWLOCK l = SRWLOCK_INIT;
++    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
++    ps3_srw_free(&l); ps3_cv_free(&cv);
++    T(l == NULL && cv == NULL, "freeing untouched slots does nothing");
++    AcquireSRWLockExclusive(&l); ReleaseSRWLockExclusive(&l);
++    AcquireSRWLockShared(&l); ReleaseSRWLockShared(&l);
++    WakeAllConditionVariable(&cv);
++    T(l != NULL && cv != NULL, "first use makes the objects");
++    ps3_srw_free(&l); ps3_cv_free(&cv);
++    T(l == NULL && cv == NULL, "free resets the slots to their initial value");
++    AcquireSRWLockExclusive(&l);
++    T(!TryAcquireSRWLockExclusive(&l), "a fresh lock after free still excludes");
++    ReleaseSRWLockExclusive(&l);
++    T(TryAcquireSRWLockExclusive(&l), "and releases");
++    ReleaseSRWLockExclusive(&l);
++    WakeConditionVariable(&cv);
++    T(cv != NULL, "a fresh condition variable after free");
++    ps3_srw_free(&l); ps3_cv_free(&cv);
++
++    ctx_like c;
++    const size_t h0 = heap_in_use();
++    for (int i = 0; i < 100000; i++) one_lifetime(&c, 1);
++    const size_t h1 = heap_in_use();
++    T(h1 <= h0 + 4096, "100000 freed lifetimes keep the heap flat");
++    for (int i = 0; i < 100000; i++) one_lifetime(&c, 0);
++    const size_t h2 = heap_in_use();
++    T(h2 > h1 + 100000u * 64u, "without the free the same loop leaks (the bug this fixes)");
++    printf("  heap: %zu -> %zu (freed) -> %zu (not freed)\n", h0, h1, h2);
++    printf("win32 sync free checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/runtime/platform/win32_compat.h b/runtime/platform/win32_compat.h
+index c6c804f..508cf56 100644
+--- a/runtime/platform/win32_compat.h
++++ b/runtime/platform/win32_compat.h
+@@ -554,6 +554,28 @@ static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c)
+     pthread_mutex_unlock(&cv->m);
+ }
+ 
++/* Free the pthread objects an SRWLOCK / CONDITION_VARIABLE slot lazily got
++ * (ps3_lazy_obj) and reset the slot to its initial NULL. Win32's are plain
++ * values with nothing to free, but these shims allocate on first use, so an
++ * object whose storage is reused -- a stack-local or memset context -- leaked
++ * one rwlock and one condvar per lifetime. Only when nothing can use the slot
++ * any more: no holder, no waiter, no concurrent waker. */
++static inline void ps3_srw_free(SRWLOCK* l)
++{
++    void* p = __atomic_exchange_n((void**)l, NULL, __ATOMIC_ACQ_REL);
++    if (!p) return;
++    pthread_rwlock_destroy((pthread_rwlock_t*)p);
++    free(p);
++}
++static inline void ps3_cv_free(CONDITION_VARIABLE* c)
++{
++    ps3_condvar* cv = (ps3_condvar*)__atomic_exchange_n((void**)c, NULL, __ATOMIC_ACQ_REL);
++    if (!cv) return;
++    pthread_cond_destroy(&cv->c);
++    pthread_mutex_destroy(&cv->m);
++    free(cv);
++}
++
+ /* The wait body, shared by the SRW and CS entry points. `unlock`/`relock`
+  * are the caller's lock in the mode it holds it. */
+ static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 2277570..2094262 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1193,6 +1193,28 @@ void spu_ch_wake(spu_context* ctx)
+     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
+ }
+ 
++/* Opt-in PS3RECOMP_SPU_CTX_FREE=1: free the channel-wait lock and condition
++ * variable a context lazily got (win32_compat.h ps3_lazy_obj) when the
++ * context's lifetime ends. Lifted jobs run on stack-local contexts and policy
++ * contexts are memset for reuse; each lifetime that was ever woken leaked
++ * both objects -- ~4 MB a minute in a MotorStorm: Pacific Rift race. Call
++ * only after the context is out of every waker's reach (spu_coh_unregister,
++ * unpublished from its thread). */
++static int spu_ctx_free_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3RECOMP_SPU_CTX_FREE"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++void spu_ch_free_sync(spu_context* ctx)
++{
++    if (!ctx || !spu_ctx_free_on()) return;
++#ifndef _WIN32
++    ps3_cv_free((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
++    ps3_srw_free((SRWLOCK*)&ctx->ch_wait_lock);
++#endif
++}
++
+ /* PS3_FTRACE: when this SPU thread last left a blocking wait. The time between
+  * two waits is a busy span, tagged with the lifted image and the SPURS workload
+  * id the kernel keeps at LS 0x1DC (SpursKernelContext.wklCurrentId) when it
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 75ad908..cf185c0 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -499,6 +499,10 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
+  * NULL (spurs_policy.c). */
+ spu_context* spu_thread_ls_peer(const spu_context* self, uint32_t spu_num);
+ 
++/* Free the context's lazily made channel-wait objects at the end of its
++ * lifetime (opt-in PS3RECOMP_SPU_CTX_FREE=1; spu_channels.c). */
++void spu_ch_free_sync(spu_context* ctx);
++
+ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+ {
+     memset(ctx, 0, sizeof(*ctx));
+diff --git a/runtime/spu/spu_lifted_job.h b/runtime/spu/spu_lifted_job.h
+index 499f3a6..0e6d01b 100644
+--- a/runtime/spu/spu_lifted_job.h
++++ b/runtime/spu/spu_lifted_job.h
+@@ -109,6 +109,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
+     spu_mfc_release(&ctx);
+     spu_coh_unregister(&ctx);
+     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
++    spu_ch_free_sync(&ctx);  /* and its lazily made channel-wait lock and condvar */
+     return (int32_t)ctx.stop_code;
+ }
+ 
+@@ -339,6 +340,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+     spu_mfc_release(&ctx);
+     spu_coh_unregister(&ctx);
+     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
++    spu_ch_free_sync(&ctx);  /* and its lazily made channel-wait lock and condvar */
+     if (local_store) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
+     return 0;
+ }
+diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
+index 4e2fc51..63b7bf0 100644
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -460,6 +460,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     spu_mfc_release(&ctx);
+     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
+     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
++    spu_ch_free_sync(&ctx);     /* its lazily made channel-wait lock and condvar */
+     free(ls);
+     return 0;
+ }
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 02a0c30..4cb79fb 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -165,7 +165,7 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
+                 spu_coh_unregister(slot->ctx);spu_mfc_release(slot->ctx);
+                 /* spu_thread_ls_peer must not hand out the context that is freed here. */
+                 if (pi->running[n] == slot->ctx) __atomic_store_n(&pi->running[n], NULL, __ATOMIC_RELEASE);
+-                free(slot->ctx);slot->ctx = NULL;
++                spu_ch_free_sync(slot->ctx);free(slot->ctx);slot->ctx = NULL;
+             }
+             slot->data = 0;slot->pm = NULL;slot->size = 0;
+             slot->entry = NULL;slot->image_id = 0;
+@@ -309,6 +309,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+         policy_publish_ctx(resident, NULL, spu_num);
+         spu_coh_unregister(ctx);
+         spu_mfc_release(ctx);
++        spu_ch_free_sync(ctx);
+         memset(ctx, 0, sizeof(*ctx));
+         spu_context_init(ctx, 0);
+         policy_publish_ctx(resident, ctx, spu_num);
+@@ -771,6 +772,7 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
+     int st = (int)ctx->status;
+     spu_coh_unregister(ctx);
+     spu_mfc_release(ctx);
++    spu_ch_free_sync(ctx);
+     free(ctx);
+     return st;
+ }
