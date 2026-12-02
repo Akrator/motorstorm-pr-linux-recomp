@@ -24,7 +24,8 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 
 ## Gameplay (needs testing on screen)
 7. **A full race to the finish:** driving, physics, AI opponents.
-8. **Game controller (in progress)** support and button mapping.
+8. **Game controller (in progress).** SDL support, mapping, hot-plug and rumble exist and pass their tests; the
+   analog triggers were all-or-nothing and are fixed (0036). Left: a race with a real pad on screen.
 9. **Festival (career) mode** progression, and trophies.
 
 ## Done
@@ -48,5 +49,6 @@ into `patches/` as changes against ps3recomp, with a regression test each.
 - Opt-in SPU context free (0034, `PS3RECOMP_SPU_CTX_FREE=1`): the ~4 MB/min memory leak in races.
 - Opt-in rect clears (0035, `PS3RECOMP_VK_RECT_CLEAR=1`): shadows; and the scene target converted on the GPU
   (`PS3RECOMP_ENG_COLOR_REINTERPRET=1`). With `SPU_MFC_LOOKUP_CACHE=1`: a steady 30 fps on all 16 tracks.
+- Analog L2/R2 pressure from a controller (0036): it used to read 255 as soon as a trigger was pressed at all.
 
 Online play is out of scope: the port runs offline.

@@ -1,0 +1,199 @@
+diff --git a/.github/workflows/linux.yml b/.github/workflows/linux.yml
+index 620d80c..98c6f3a 100644
+--- a/.github/workflows/linux.yml
++++ b/.github/workflows/linux.yml
+@@ -281,6 +281,9 @@ jobs:
+         run: |
+           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs) -lm
+           /tmp/test_pad_face_button_hint
++          # The real SDL controller layer, through a virtual controller: analog triggers keep their pressure.
++          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_sdl_virtual libs/input/tests/test_pad_sdl_virtual.c $(sdl2-config --libs) -lm
++          SDL_VIDEODRIVER=dummy /tmp/test_pad_sdl_virtual
+ 
+       # cellPad keyboard fallback on port 0 (SDL source, fake keyboard and focus).
+       - name: Run the pad keyboard test
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index ab241cf..92724c7 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -1181,7 +1181,10 @@ skip_inject: ;
+             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x01, CELL_PAD_BTN_OFFSET_PRESS_L2 },
+             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x02, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
+         for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++)
+-            if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] < 255)
++            /* Only where no pressure was reported at all: a controller's
++             * analog trigger past the digital threshold keeps its real
++             * value (half throttle stays half, not 255). */
++            if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] == 0)
+                 data->button[pm[k].off] = 255;
+     }
+ 
+@@ -1424,10 +1427,13 @@ s32 cellPadSetPressMode(u32 port_no, u32 mode)
+         return CELL_PAD_ERROR_NOT_OPENED;
+     if (port_no >= CELL_PAD_MAX_PORT_NUM)
+         return CELL_PAD_ERROR_INVALID_PARAMETER;
++    const u32 was = s_port_setting[port_no] & CELL_PAD_SETTING_PRESS_ON;
+     if (mode)
+         s_port_setting[port_no] |= CELL_PAD_SETTING_PRESS_ON;
+     else
+         s_port_setting[port_no] &= ~(u32)CELL_PAD_SETTING_PRESS_ON;
++    if (was != (s_port_setting[port_no] & CELL_PAD_SETTING_PRESS_ON))
++        printf("[cellPad] SetPressMode(port %u) -> %s\n", port_no, mode ? "on" : "off");
+     return CELL_OK;
+ }
+ 
+diff --git a/libs/input/tests/test_pad_sdl_virtual.c b/libs/input/tests/test_pad_sdl_virtual.c
+new file mode 100644
+index 0000000..da5bea8
+--- /dev/null
++++ b/libs/input/tests/test_pad_sdl_virtual.c
+@@ -0,0 +1,149 @@
++/* cellPad through the real SDL2 game-controller layer: a virtual controller
++ * (SDL_JoystickAttachVirtualEx, an Xbox-style layout with SDL's own mapping)
++ * is found and opened by the backend, and what it reports reaches the guest's
++ * CellPadData as a racing game reads it -- press mode on: analog R2/L2 as
++ * pressure (throttle and brake), the left stick, face buttons by position,
++ * the D-pad, and rest values when everything is let go. A trigger past the
++ * digital threshold keeps its analog pressure (it used to read 255: throttle
++ * and brake were all or nothing). Unlike the other pad
++ * tests, no SDL call is faked here.
++ *
++ *   cc -std=gnu17 -I include $(sdl2-config --cflags) \
++ *      libs/input/tests/test_pad_sdl_virtual.c $(sdl2-config --libs) -lm \
++ *      -o /tmp/test_pad_sdl_virtual && /tmp/test_pad_sdl_virtual
++ */
++#include "../cellPad.c"
++#include <assert.h>
++#include <sys/mman.h>
++#include <time.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++u32 cellGcm_flip_request_count(void) { return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static int checks, failures;
++#define T(c, msg) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
++
++#define PKT 0x2000u
++/* DIGITAL2 holds the host's L2..Square flags (bits 8-15) shifted down by 8. */
++#define D2(f) ((unsigned)(f) >> 8)
++static unsigned btn(int k) { return ((unsigned)vm_base[PKT + 4u + 2u * (u32)k] << 8) | vm_base[PKT + 5u + 2u * (u32)k]; }
++
++static SDL_Joystick* s_vjoy;
++
++/* Past the backend's poll interval, then one packet. */
++static void read_pad(void)
++{
++    struct timespec ts = { 0, (PAD_POLL_INTERVAL_MS + 2) * 1000000L };
++    nanosleep(&ts, NULL);
++    T(cellPadGetData(0, (CellPadData*)(uintptr_t)PKT) == CELL_OK, "GetData ok");
++}
++
++/* A virtual joystick's trigger axis spans the full -32768..32767 range, which
++ * SDL's mapping turns into 0..32767: released is -32768. */
++static Sint16 trig(int v) { return (Sint16)(v * 2 - 32768 < -32768 ? -32768 : (v * 2 - 32768 > 32767 ? 32767 : v * 2 - 32768)); }
++
++static void release_all(void)
++{
++    for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++)
++        SDL_JoystickSetVirtualAxis(s_vjoy, a, (a == SDL_CONTROLLER_AXIS_TRIGGERLEFT || a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) ? -32768 : 0);
++    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; b++) SDL_JoystickSetVirtualButton(s_vjoy, b, 0);
++}
++
++int main(void)
++{
++    setenv("PAD_ALWAYS_CHANGE", "1", 1);   /* a packet on every read */
++    setenv("PAD_NO_KEYBOARD", "1", 1);
++    setenv("SDL_VIDEODRIVER", "dummy", 1);
++    vm_base = mmap(NULL, 1u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    assert(vm_base != MAP_FAILED);
++
++    T(SDL_Init(SDL_INIT_GAMECONTROLLER) == 0, "SDL game controller init");
++    SDL_VirtualJoystickDesc d;
++    SDL_zero(d);
++    d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++    d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
++    d.naxes = SDL_CONTROLLER_AXIS_MAX;      /* axes and buttons in SDL's controller order */
++    d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
++    d.vendor_id = 0x045e; d.product_id = 0x028e;
++    d.name = "virtual x360 (test)";
++    const int idx = SDL_JoystickAttachVirtualEx(&d);
++    T(idx >= 0, "virtual controller attached");
++    T(SDL_IsGameController(idx), "SDL maps it as a game controller");
++
++    T(cellPadInit(1) == CELL_OK, "cellPadInit");
++    T(s_sdl_controllers[0] != NULL, "backend opened the controller on port 0");
++    if (!s_sdl_controllers[0]) { printf("sdl virtual pad checks=%d failures=%d\n", checks, failures); return 1; }
++    s_vjoy = SDL_GameControllerGetJoystick(s_sdl_controllers[0]);
++    T(cellPadSetPressMode(0, 1) == CELL_OK, "press mode on");
++
++    /* At rest. */
++    release_all();
++    read_pad();
++    T(vm_read32(PKT) == CELL_PAD_LEN_CHANGE_PRESS_ON, "press-mode packet length");
++    T(btn(CELL_PAD_BTN_OFFSET_DIGITAL1) == 0 && btn(CELL_PAD_BTN_OFFSET_DIGITAL2) == 0, "nothing pressed at rest");
++    T(btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 127 && btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 127,
++      "left stick centred");
++    T(btn(CELL_PAD_BTN_OFFSET_PRESS_R2) == 0 && btn(CELL_PAD_BTN_OFFSET_PRESS_L2) == 0, "triggers released");
++
++    /* Half throttle, a little brake, steering hard left. */
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, trig(16384));
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_TRIGGERLEFT, trig(4000));
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_LEFTX, -32768);
++    read_pad();
++    const unsigned r2 = btn(CELL_PAD_BTN_OFFSET_PRESS_R2), l2 = btn(CELL_PAD_BTN_OFFSET_PRESS_L2);
++    printf("  R2 half -> %u, L2 4000 -> %u, stick x -> %u\n", r2, l2, btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X));
++    T(r2 >= 120 && r2 <= 135, "R2 half way reads about half pressure");
++    T(l2 >= 25 && l2 <= 40, "L2 light press reads light pressure");
++    T(btn(CELL_PAD_BTN_OFFSET_DIGITAL2) & D2(CELL_PAD_CTRL_R2), "R2 digital bit with the trigger past the threshold");
++    T(btn(CELL_PAD_BTN_OFFSET_DIGITAL2) & D2(CELL_PAD_CTRL_L2), "L2 digital bit");
++    T(btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 0, "stick full left reads 0");
++
++    /* Full throttle, stick full right and down. */
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 32767);
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_LEFTX, 32767);
++    SDL_JoystickSetVirtualAxis(s_vjoy, SDL_CONTROLLER_AXIS_LEFTY, 32767);
++    read_pad();
++    T(btn(CELL_PAD_BTN_OFFSET_PRESS_R2) == 255, "R2 full reads 255");
++    T(btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 255 && btn(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 255,
++      "stick full right / down reads 255");
++
++    /* Face buttons by position (A bottom = Cross, B right = Circle) and the D-pad. */
++    release_all();
++    SDL_JoystickSetVirtualButton(s_vjoy, SDL_CONTROLLER_BUTTON_A, 1);
++    SDL_JoystickSetVirtualButton(s_vjoy, SDL_CONTROLLER_BUTTON_B, 1);
++    SDL_JoystickSetVirtualButton(s_vjoy, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 1);
++    SDL_JoystickSetVirtualButton(s_vjoy, SDL_CONTROLLER_BUTTON_DPAD_UP, 1);
++    SDL_JoystickSetVirtualButton(s_vjoy, SDL_CONTROLLER_BUTTON_START, 1);
++    read_pad();
++    const unsigned d1 = btn(CELL_PAD_BTN_OFFSET_DIGITAL1), d2 = btn(CELL_PAD_BTN_OFFSET_DIGITAL2);
++    T(d2 == D2(CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_CIRCLE | CELL_PAD_CTRL_R1), "A = Cross, B = Circle, RB = R1");
++    T(d1 == (CELL_PAD_CTRL_UP | CELL_PAD_CTRL_START), "D-pad up and Start");
++    T(btn(CELL_PAD_BTN_OFFSET_PRESS_CROSS) == 255 && btn(CELL_PAD_BTN_OFFSET_PRESS_SQUARE) == 0,
++      "Cross full pressure, Square none");
++
++    /* Let go: back to rest. */
++    release_all();
++    read_pad();
++    T(btn(CELL_PAD_BTN_OFFSET_DIGITAL1) == 0 && btn(CELL_PAD_BTN_OFFSET_DIGITAL2) == 0 &&
++      btn(CELL_PAD_BTN_OFFSET_PRESS_R2) == 0, "released again");
++
++    /* Unplugged: the port reports no pad. */
++    SDL_JoystickDetachVirtual(idx);
++    struct timespec ts = { 1, 100000000L };   /* past PAD_SDL_RESCAN_MS */
++    nanosleep(&ts, NULL);
++    read_pad();
++    T(s_sdl_controllers[0] == NULL, "backend closed the unplugged controller");
++
++    cellPadEnd();
++    SDL_Quit();
++    printf("sdl virtual pad checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}

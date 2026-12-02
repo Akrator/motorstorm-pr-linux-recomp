@@ -1785,3 +1785,19 @@ wakes. Most likely it also checks wklInfo.addr (taskset PM address, 0 here) or s
   `PS3RECOMP_VK_RECT_CLEAR=1`, `PS3RECOMP_SPU_CTX_FREE=1`, `PS3RECOMP_ENG_COLOR_REINTERPRET=1`, and the earlier
   `PS3RECOMP_VK_ASYNC_FLUSH=1 PS3RECOMP_VTX_RANGE_REMAP=1 PS3RECOMP_VK_BATCH_COLOR_COPY=1 PS3RECOMP_VTX_CACHE=1`.
 - Open: a rare 2 s hitch on Mudslide (once ~22 fps; once one 100 ms acquire timeout); glow, reflections, LOD vs RPCS3.
+
+### Game controller (2026-12-02)
+- **Existing:** `cellPad.c` has an SDL2 game-controller backend: all buttons and both sticks, L2/R2 from the trigger
+  axes (digital past 3000/32767, pressure 0-255), hot-plug, rumble, face buttons by position. All five pad tests pass.
+- **The game's modes:** a headless run (`runs/race-chain-padmodes-Tuld7reZ`) logs `SetPressMode(port 0) -> on` (new
+  log line) and `SetSensorMode(port 0) -> on`: it reads button pressure and the SIXAXIS block (at-rest values).
+- **Bug fixed (patch 0036):** the pressure promotion for injected input (a set digital bit with pressure < 255 gives
+  255) also overwrote a controller's real trigger pressure, so any trigger past the threshold read 255: throttle and
+  brake on the triggers were all or nothing. Now only a pressure of 0 is promoted (keyboard, PAD_FILE, PAD_SCRIPT
+  unchanged; their tests pass).
+- **New test:** `libs/input/tests/test_pad_sdl_virtual.c`, 28 checks through the real SDL2 layer with a virtual
+  controller (`SDL_JoystickAttachVirtualEx`): rest values, half R2 = 127, light L2 = 31, stick extremes, A = Cross,
+  B = Circle, RB = R1, D-pad, Start, unplug. Without the fix it fails the two analog checks. Note: a virtual trigger
+  axis spans -32768..32767 (released = -32768).
+- **Host:** no real pad test possible yet: the running kernel 7.3.5-2 has no module directory (7.3.7-1 installed),
+  so neither `xpad` nor `uinput` can load. After a reboot, expect `[cellPad] SDL controller connected ...`.
